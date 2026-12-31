@@ -11,3 +11,14 @@ downloads/
 # 打包输出（leno -p）—— 产物落在 <源码目录>/dist
 dist/
 .cm
+
+# MyGo Desktop & Sidecar 构建产物
+desktop/node_modules/
+desktop/dist/
+desktop/build/
+desktop/.mygo/
+desktop/resources/darwin-*/
+desktop/resources/windows-*/
+desktop/resources/linux-*/
+desktop/resources/sidecar/
+win_leno/

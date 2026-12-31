@@ -1,0 +1,779 @@
+// sidecar/musicdl_server.leno — LenoMusic Headless HTTP Sidecar
+//
+// 职责：作为无头本地 HTTP 服务运行，复用 lib/core + lib/import + lib/library + plugins/sources.bin，
+//       为 MyGo 桌面客户端提供搜索/探链/直链/封面/歌词/下载/历史/歌单导入/音乐库/设置 API。
+//       刻意不 import SDL3，可在无图形环境稳定运行。
+//
+// 用法：
+//   leno sidecar/musicdl_server.leno --port 0 --token <secret> [--plugin <path>] [--outdir <dir>]
+
+import strings
+import dirs
+import files
+import jsons
+import times
+import threads
+import "HTTP" as http
+import "WebNet" as net
+import "../lib/core/dl_engine.leno" as eng
+import "../lib/core/plugin_provider.leno" as pluginprov
+import "../lib/core/source_provider.leno" as sprov
+import "../lib/core/songrow.leno" as srow
+import "../lib/core/song_util.leno" as util
+import "../lib/core/dl_settings.leno" as dlset
+import "../lib/core/dl_history.leno" as hist
+import "../lib/core/dl_version.leno" as ver
+import "../lib/library/library.leno" as libmod
+import "../lib/import/playlist_link.leno" as plink
+import "../lib/import/import_list.leno" as ilist
+import "../lib/import/import_match.leno" as imatch
+
+use net.HttpClient
+use sprov.(SourceInfo, SourceProvider)
+
+var g_token = ""
+var g_defaultOutDir = ""
+var g_cacheDir = ""
+var g_pluginOk = false
+var g_provider = sprov.empty_provider()
+var g_searchCancel = threads.atomic(0)
+
+// ==================== 工具函数 ====================
+
+func parse_json_body(Dict req): Dict {
+    string raw = ""
+    if req.has("body") {
+        var b = req["body"]
+        if b is string => s { raw = s }
+    }
+    if strings.trim(raw) == "" { return {} }
+    try {
+        var parsed = jsons.decode(raw)
+        if parsed is Dict => d { return d }
+    } catch e {
+        string _m = eng.errmsg(e)
+        return {}
+    }
+    return {}
+}
+
+func d_str(Dict d, string key, string def = ""): string {
+    if not d.has(key) { return def }
+    var v = d[key]
+    if v is string => s { return s }
+    if v is int => n { return _str(n) }
+    if v is float => f { return _str(f) }
+    if v is bool => b { return if b then "true" else "false" }
+    return def
+}
+
+func d_int(Dict d, string key, int def = 0): int {
+    if not d.has(key) { return def }
+    var v = d[key]
+    if v is int => n { return n }
+    if v is float => f { return _int(f) }
+    if v is string => s { return _int_or(s, def) }
+    return def
+}
+
+func d_bool(Dict d, string key, bool def = false): bool {
+    if not d.has(key) { return def }
+    var v = d[key]
+    if v is bool => b { return b }
+    if v is int => n { return n != 0 }
+    if v is string => s {
+        string lo = strings.trim(s).to_lower()
+        if lo == "true" or lo == "1" { return true }
+        if lo == "false" or lo == "0" { return false }
+    }
+    return def
+}
+
+func d_str_array(Dict d, string key): Array[string] {
+    Array[string] out = []
+    if not d.has(key) { return out }
+    var v = d[key]
+    if v is Array => arr {
+        for arr to item {
+            if item is string => s { out.add(s) }
+        }
+    }
+    return out
+}
+
+func to_str_row(any item): Array[string] {
+    Array[string] out = []
+    if item is Array => arr {
+        for arr to x {
+            if x is string => s { out.add(s) }
+            else { out.add(_str(x)) }
+        }
+    }
+    return out
+}
+
+func row_to_dict(Array[string] r): Dict {
+    string src = eng.srcid(r)
+    int durSec = _int_or(srow.rowduration(r), 0)
+    int nbytes = srow.rowbytes(r)
+    string url = srow.rowurl(r)
+    bool hasUrl = url != ""
+    return {
+        id: srow.rowid(r),
+        name: srow.rowname(r),
+        artist: srow.rowartist(r),
+        album: srow.rowalbum(r),
+        duration: durSec,
+        durationText: eng.fmtduration(durSec),
+        ext: srow.rowext(r),
+        sizetext: srow.rowsizetext(r),
+        bytes: nbytes,
+        src: src,
+        srcName: eng.srcname(src),
+        url: url,
+        cover: srow.rowcover(r),
+        playlist: srow.rowplaylist(r),
+        subdir: srow.rowsubdir(r),
+        downloadable: hasUrl or nbytes > 0,
+        trialClip: eng.trial_clip(r)
+    }
+}
+
+func dict_to_row(Dict d): Array[string] {
+    return [
+        d_str(d, "id"),
+        d_str(d, "name"),
+        d_str(d, "artist"),
+        d_str(d, "album"),
+        _str(d_int(d, "duration", 0)),
+        d_str(d, "ext"),
+        d_str(d, "sizetext"),
+        _str(d_int(d, "bytes", 0)),
+        d_str(d, "src", "kuwo"),
+        d_str(d, "url"),
+        d_str(d, "cover"),
+        d_str(d, "playlist"),
+        d_str(d, "subdir")
+    ]
+}
+
+func dict_to_songrow(Dict d): srow.SongRow {
+    return new srow.SongRow(
+        id = d_str(d, "id"),
+        name = d_str(d, "name"),
+        artist = d_str(d, "artist"),
+        album = d_str(d, "album"),
+        duration = _str(d_int(d, "duration", 0)),
+        ext = d_str(d, "ext", "flac"),
+        sizetext = d_str(d, "sizetext"),
+        bytes = d_int(d, "bytes", 0),
+        src = d_str(d, "src", "kuwo"),
+        url = d_str(d, "url"),
+        cover = d_str(d, "cover"),
+        playlist = d_str(d, "playlist"),
+        subdir = d_str(d, "subdir"),
+        force = d_bool(d, "force", false),
+        track = d_int(d, "track", 0)
+    )
+}
+
+func resolve_outdir(string reqDir): string {
+    if strings.trim(reqDir) != "" { return reqDir }
+    dlset.DlSettings st = dlset.load()
+    if strings.trim(st.outdir) != "" { return st.outdir }
+    if g_defaultOutDir != "" { return g_defaultOutDir }
+    return dirs.join(dirs.script_dir(), "downloads")
+}
+
+func resolve_cachedir(string outdir): string {
+    dlset.DlSettings st = dlset.load()
+    if strings.trim(st.cachedir) != "" { return st.cachedir }
+    if g_cacheDir != "" { return g_cacheDir }
+    return dirs.join(outdir, "试听缓存")
+}
+
+func settings_to_dict(dlset.DlSettings s): Dict {
+    string outdir = resolve_outdir(s.outdir)
+    string cachedir = resolve_cachedir(outdir)
+    return {
+        workers: s.workers,
+        lyric: s.lyric,
+        limit: s.limit,
+        sources: s.sources,
+        sourcesSet: s.sourcesSet,
+        volume: s.volume,
+        loop: s.loop,
+        outdir: outdir,
+        fmt: s.fmt,
+        cachedir: cachedir,
+        nameorder: s.nameorder,
+        fontscale: s.fontscale,
+        lyricmode: s.lyricmode,
+        cover: s.cover,
+        embed: s.embed,
+        trayEnabled: s.trayEnabled,
+        closeToTray: s.closeToTray,
+        instantSearch: s.instantSearch,
+        pathTpl: s.pathTpl,
+        nameTpl: s.nameTpl,
+        conflict: s.conflict,
+        importSrcs: s.importSrcs,
+        importDelay: s.importDelay,
+        importLimit: s.importLimit,
+        importWorkers: s.importWorkers,
+        dark: s.dark,
+        sourceVersion: s.sourceVersion
+    }
+}
+
+func apply_settings_to_engine(dlset.DlSettings s) {
+    eng.set_name_order(s.nameorder)
+    eng.set_lyric_mode(s.lyricmode)
+    eng.set_templates(s.pathTpl, s.nameTpl, s.conflict)
+}
+
+func scan_audio_dir(string dirPath): Array[Dict] {
+    Array[Dict] items = []
+    if dirPath == "" or not dirs.exists(dirPath) { return items }
+    Array[string] paths = libmod.collect_audio(dirPath)
+    for paths to p {
+        try {
+            var st = dirs.stat(p)
+            string base = dirs.basename(p)
+            string stem = dirs.stem(base)
+            string extRaw = dirs.extname(base)
+            string ext = if strings.starts_with(extRaw, ".") then extRaw.byte_slice(1, extRaw.byte_len() - 1).to_lower() else extRaw.to_lower()
+            string title = stem
+            string artist = ""
+            int sep = strings.byte_find(stem, " - ")
+            if sep > 0 {
+                title = strings.trim(stem.byte_slice(0, sep - 1))
+                artist = strings.trim(stem.byte_slice(sep + 3, stem.byte_len() - 1))
+            }
+            items.add({
+                path: p,
+                filename: base,
+                name: title,
+                artist: artist,
+                ext: ext,
+                bytes: st.size,
+                sizetext: strings.fmt_size(st.size),
+                mtime: st.mtime
+            })
+        } catch e {
+            string _m = eng.errmsg(e)
+        }
+    }
+    return items
+}
+
+// ==================== 线程 worker ====================
+
+func search_src_worker(string src, string kw, int limit, Atomic cancel): Array[Array[string]] {
+    return eng.search_source_cancel(src, kw, limit, null, cancel)
+}
+
+func probe_slice_worker(Array[Array[string]] rows, int budget, Atomic cancel): Array[Array[string]] {
+    return eng.probe_rows_budget_cancel(rows, budget, cancel)
+}
+
+// ==================== 路由处理 ====================
+
+func handle_health(Dict req): Dict {
+    Array[SourceInfo] srcs = g_provider.listSources()
+    return http.json({
+        ok: true,
+        version: ver.APP_VERSION,
+        pluginOk: g_pluginOk,
+        pluginVersion: pluginprov.local_version(),
+        pluginStatus: pluginprov.plugin_status(),
+        sourcesCount: srcs.len()
+    })
+}
+
+func handle_sources(Dict req): Dict {
+    Array[SourceInfo] srcs = g_provider.listSources()
+    Array[Dict] out = []
+    for srcs to s {
+        out.add({
+            id: s.id,
+            name: s.name,
+            avail: s.avail,
+            note: s.note,
+            mode: s.mode
+        })
+    }
+    return http.json({ok: true, sources: out, pluginVersion: pluginprov.local_version()})
+}
+
+func handle_search(Dict req): Dict {
+    Dict body = parse_json_body(req)
+    string kw = strings.trim(d_str(body, "keyword", ""))
+    if kw == "" {
+        return http.jsonStatus(400, {ok: false, error: "keyword 不能为空"})
+    }
+    int limit = dlset.clamp_limit(d_int(body, "limit", 20))
+    bool doProbe = d_bool(body, "probe", true)
+    int probeBudget = d_int(body, "probeBudget", 5000)
+    if probeBudget < 1000 { probeBudget = 1000 }
+    if probeBudget > 20000 { probeBudget = 20000 }
+    Array[string] srcs = d_str_array(body, "sources")
+    if srcs.len() == 0 {
+        Array[SourceInfo] all = g_provider.listSources()
+        for all to s {
+            if s.avail { srcs.add(s.id) }
+        }
+    }
+    if srcs.len() == 0 { srcs.add("kuwo") }
+
+    g_searchCancel.store(1)
+    try { g_provider.cancelAll() } catch e { string _m = eng.errmsg(e) }
+    Atomic cancel = threads.atomic(0)
+    g_searchCancel = cancel
+    // 阶段 A：在主线程依次执行各音源搜索（避免 macOS 下子线程写 LenoWeb 模块全局槽导致卡死/空结果）
+    Array[Array[string]] rawRows = []
+    for srcs to sid {
+        if cancel.load() != 0 { break }
+        try {
+            Array[Array[string]] part = eng.search_source_cancel(sid, kw, limit, null, cancel)
+            for part to r { rawRows.add(r) }
+        } catch e {
+            string _m = eng.errmsg(e)
+        }
+    }
+
+    // 阶段 B：探链（同样在主线程带预算执行，避免跨线程污染 curl 句柄）
+    Array[Array[string]] finalRows = rawRows
+    if doProbe and rawRows.len() > 0 and cancel.load() == 0 {
+        try {
+            finalRows = eng.probe_rows_budget_cancel(rawRows, probeBudget, cancel)
+        } catch e {
+            finalRows = rawRows
+        }
+    }
+
+    Array[Dict] items = []
+    int hiddenCount = 0
+    for finalRows to r {
+        Dict d = row_to_dict(r)
+        if not (d["downloadable"] as bool) { hiddenCount = hiddenCount + 1 }
+        items.add(d)
+    }
+    return http.json({
+        ok: true,
+        keyword: kw,
+        total: items.len(),
+        hiddenCount: hiddenCount,
+        items: items
+    })
+}
+
+func handle_probe(Dict req): Dict {
+    Dict body = parse_json_body(req)
+    Array[Array[string]] rows = []
+    if body.has("items") {
+        var rawItems = body["items"]
+        if rawItems is Array => arr {
+            for arr to it {
+                if it is Dict => d { rows.add(dict_to_row(d)) }
+            }
+        }
+    }
+    if rows.len() == 0 { return http.json({ok: true, items: []}) }
+    Atomic cancel = threads.atomic(0)
+    Array[Array[string]] probed = rows
+    try {
+        probed = eng.probe_rows_budget_cancel(rows, 15000, cancel)
+    } catch e {
+        probed = rows
+    }
+    Array[Dict] items = []
+    for probed to r { items.add(row_to_dict(r)) }
+    return http.json({ok: true, items: items})
+}
+
+func handle_track_url(Dict req): Dict {
+    Dict body = parse_json_body(req)
+    string src = d_str(body, "src", "kuwo")
+    string id = d_str(body, "id", "")
+    string existing = d_str(body, "url", "")
+    if id == "" and existing == "" {
+        return http.jsonStatus(400, {ok: false, error: "缺少 id 或 url"})
+    }
+    string link = existing
+    if link == "" {
+        link = g_provider.directUrl(src, id)
+    }
+    Array[string] hdrs = g_provider.headersFor(src)
+    string cover = d_str(body, "cover", "")
+    if cover == "" and id != "" {
+        try { cover = g_provider.coverUrl(src, id) } catch e { cover = "" }
+    }
+    return http.json({
+        ok: link != "",
+        url: link,
+        cover: cover,
+        headers: hdrs
+    })
+}
+
+func handle_track_lyric(Dict req): Dict {
+    Dict body = parse_json_body(req)
+    srow.SongRow job = dict_to_songrow(body)
+    string src = if job.src == "" then "kuwo" else job.src
+    string outdir = resolve_outdir("")
+    string tmpDir = dirs.join(resolve_cachedir(outdir), "_lrc_tmp")
+    dirs.mkdir_p(tmpDir)
+    string safeName = util.sanitizefilename(job.id + "_" + src + "_" + job.name)
+    if safeName == "" { safeName = "lyric_" + _str(_int(times.now())) }
+    string lrcPath = dirs.join(tmpDir, safeName + ".lrc")
+    int n = 0
+    try {
+        n = g_provider.saveLyric(job, lrcPath, src)
+    } catch e { n = 0 }
+    string content = ""
+    if n > 0 and files.exists(lrcPath) {
+        try { content = files.read(lrcPath) } catch e { content = "" }
+    }
+    return http.json({
+        ok: content != "",
+        bytes: n,
+        lrc: content
+    })
+}
+
+func handle_download_one(Dict req): Dict {
+    Dict body = parse_json_body(req)
+    srow.SongRow job = dict_to_songrow(body)
+    string mode = d_str(body, "mode", "download") // "download" | "cache"
+    bool wantLyric = d_bool(body, "wantLyric", true)
+    bool lyricOnly = d_bool(body, "lyricOnly", false)
+    string outdir = resolve_outdir(d_str(body, "outdir", ""))
+    string targetDir = if mode == "cache" then resolve_cachedir(outdir) else outdir
+    dirs.mkdir_p(targetDir)
+
+    string src = if job.src == "" then "kuwo" else job.src
+    string ext = if job.ext == "" then "flac" else job.ext.to_lower()
+    string base = eng.preview_base(job)
+    if base == "" { base = util.sanitizefilename(job.name + " - " + job.artist) }
+    string outPath = dirs.join(targetDir, base + "." + ext)
+    string lrcPath = util.lrcpath(outPath)
+
+    if lyricOnly {
+        int lb = 0
+        try { lb = g_provider.saveLyric(job, lrcPath, src) } catch e { lb = 0 }
+        return http.json({
+            ok: lb > 0,
+            path: lrcPath,
+            lyricBytes: lb,
+            status: if lb > 0 then "done" else "no_lyric"
+        })
+    }
+
+    // 已存在则直接复用（非强制重下）
+    if not job.force and files.exists(outPath) {
+        var st = dirs.stat(outPath)
+        if st.size > 1024 {
+            return http.json({
+                ok: true,
+                path: outPath,
+                bytes: st.size,
+                sizetext: strings.fmt_size(st.size),
+                cached: true,
+                status: "exists"
+            })
+        }
+    }
+
+    string link = job.url
+    if link == "" { link = g_provider.directUrl(src, job.id) }
+    if link == "" {
+        return http.jsonStatus(502, {ok: false, error: "无法获取直链", status: "no_url"})
+    }
+
+    HttpClient client = new HttpClient()
+    eng.preparefor(client, src)
+    int got = 0
+    try {
+        got = eng.dl_one(client, link, outPath, null, 0, null)
+    } catch ex {
+        return http.jsonStatus(500, {ok: false, error: eng.errmsg(ex), status: "failed"})
+    }
+
+    int lb = 0
+    if wantLyric and got > 0 {
+        try { lb = g_provider.saveLyric(job, lrcPath, src) } catch e { lb = 0 }
+    }
+
+    if got > 0 and mode == "download" {
+        string label = job.name + " - " + job.artist
+        Array[string] hrow = hist.mkrow(
+            label, ext, strings.fmt_size(got), "完成", outPath, _int(times.now()),
+            got, src, job.id, job.album, ext, job.playlist, job.name, job.artist, _int(times.now())
+        )
+        hist.append([hrow])
+    }
+
+    return http.json({
+        ok: got > 0,
+        path: outPath,
+        bytes: got,
+        sizetext: strings.fmt_size(got),
+        lyricBytes: lb,
+        status: if got > 0 then "done" else "failed"
+    })
+}
+
+func handle_local_files(Dict req): Dict {
+    string outdir = resolve_outdir(http.query(req, "outdir", ""))
+    string cachedir = resolve_cachedir(outdir)
+    Array[Dict] downloaded = scan_audio_dir(outdir)
+    Array[Dict] cached = scan_audio_dir(cachedir)
+    Array[Array[string]] hrows = hist.load()
+    Array[Dict] history = []
+    for hrows to r {
+        history.add({
+            label: hist.hlabel(r),
+            name: hist.htitle(r),
+            artist: hist.hartist(r),
+            album: hist.halbum(r),
+            ext: hist.hext(r),
+            size: hist.hsize(r),
+            bytes: hist.hbytes(r),
+            status: hist.hstatus(r),
+            path: hist.hpath(r),
+            time: hist.htime_text(r),
+            src: hist.hsrc(r),
+            songId: hist.hsongid(r),
+            playlist: hist.hplaylist(r)
+        })
+    }
+    return http.json({
+        ok: true,
+        outdir: outdir,
+        cachedir: cachedir,
+        downloaded: downloaded,
+        cached: cached,
+        history: history
+    })
+}
+
+func handle_history_clear(Dict req): Dict {
+    bool ok = hist.clear()
+    return http.json({ok: ok})
+}
+
+func handle_settings_get(Dict req): Dict {
+    dlset.DlSettings st = dlset.load()
+    return http.json({ok: true, settings: settings_to_dict(st)})
+}
+
+func handle_settings_put(Dict req): Dict {
+    Dict body = parse_json_body(req)
+    dlset.DlSettings st = dlset.load()
+    if body.has("workers") { st.workers = dlset.clamp_workers(d_int(body, "workers", st.workers)) }
+    if body.has("lyric") { st.lyric = d_bool(body, "lyric", st.lyric) }
+    if body.has("limit") { st.limit = dlset.clamp_limit(d_int(body, "limit", st.limit)) }
+    if body.has("sources") {
+        st.sources = d_str_array(body, "sources")
+        st.sourcesSet = true
+    }
+    if body.has("volume") { st.volume = dlset.clamp_volume(d_int(body, "volume", st.volume)) }
+    if body.has("loop") { st.loop = dlset.clamp_loop(d_int(body, "loop", st.loop)) }
+    if body.has("outdir") { st.outdir = d_str(body, "outdir", st.outdir) }
+    if body.has("fmt") { st.fmt = d_str(body, "fmt", st.fmt) }
+    if body.has("cachedir") { st.cachedir = d_str(body, "cachedir", st.cachedir) }
+    if body.has("nameorder") { st.nameorder = dlset.clamp_nameorder(d_str(body, "nameorder", st.nameorder)) }
+    if body.has("lyricmode") { st.lyricmode = dlset.clamp_lyricmode(d_str(body, "lyricmode", st.lyricmode)) }
+    if body.has("cover") { st.cover = d_bool(body, "cover", st.cover) }
+    if body.has("embed") { st.embed = d_bool(body, "embed", st.embed) }
+    if body.has("pathTpl") { st.pathTpl = d_str(body, "pathTpl", st.pathTpl) }
+    if body.has("nameTpl") { st.nameTpl = d_str(body, "nameTpl", st.nameTpl) }
+    if body.has("conflict") { st.conflict = dlset.clamp_conflict(d_str(body, "conflict", st.conflict)) }
+    dlset.save(st)
+    apply_settings_to_engine(st)
+    return http.json({ok: true, settings: settings_to_dict(st)})
+}
+
+func handle_import_parse(Dict req): Dict {
+    Dict body = parse_json_body(req)
+    string text = d_str(body, "text", "")
+    string filename = d_str(body, "filename", "")
+    string fmt = d_str(body, "format", "auto")
+    if strings.trim(text) == "" {
+        return http.jsonStatus(400, {ok: false, error: "输入内容为空"})
+    }
+    Array[string] urls = plink.extract_urls(text)
+    if urls.len() > 0 {
+        plink.PlaylistResult pr = plink.fetch(text)
+        Array[Dict] items = []
+        for pr.rows to r {
+            items.add({
+                name: if r.len() > 0 then r[0] else "",
+                artist: if r.len() > 1 then r[1] else "",
+                album: if r.len() > 2 then r[2] else "",
+                duration: if r.len() > 3 then r[3] else ""
+            })
+        }
+        return http.json({
+            ok: pr.error == "",
+            error: pr.error,
+            source: pr.platform,
+            playlistName: pr.name,
+            items: items
+        })
+    }
+    Array[Array[string]] parsed = ilist.dedupe(ilist.parse_text(text, filename, fmt))
+    Array[Dict] items = []
+    for parsed to r {
+        items.add({
+            name: if r.len() > 0 then r[0] else "",
+            artist: if r.len() > 1 then r[1] else "",
+            album: if r.len() > 2 then r[2] else "",
+            duration: if r.len() > 3 then r[3] else ""
+        })
+    }
+    return http.json({
+        ok: true,
+        source: "file",
+        playlistName: if filename != "" then filename else "导入歌单",
+        items: items
+    })
+}
+
+func handle_library_scan(Dict req): Dict {
+    Dict body = parse_json_body(req)
+    string root = resolve_outdir(d_str(body, "dir", ""))
+    Array[Array[string]] rows = libmod.scan(root)
+    Array[Dict] items = []
+    for rows to r {
+        items.add({
+            path: libmod.lib_path(r),
+            name: libmod.lib_title(r),
+            artist: libmod.lib_artist(r),
+            album: libmod.lib_album(r),
+            ext: libmod.lib_ext(r),
+            bytes: libmod.lib_size(r),
+            sizetext: strings.fmt_size(libmod.lib_size(r)),
+            duration: libmod.lib_dur(r),
+            quality: libmod.lib_qname(r),
+            rank: libmod.lib_rank(r),
+            key: libmod.lib_key(r),
+            keep: libmod.lib_keep(r)
+        })
+    }
+    return http.json({ok: true, dir: root, total: items.len(), items: items})
+}
+
+func register_routes(Dict app) {
+    http.cors(app, "*")
+    http.before(app, func(Dict req): any {
+        string path = d_str(req, "path", "")
+        if path == "/api/health" { return null }
+        if g_token == "" { return null }
+        string auth = http.header(req, "authorization", "")
+        string qtok = http.query(req, "token", "")
+        if auth == "Bearer " + g_token or qtok == g_token { return null }
+        return http.jsonStatus(401, {ok: false, error: "unauthorized"})
+    })
+    http.get(app, "/api/health", handle_health)
+    http.post(app, "/api/shutdown", func(Dict req): Dict {
+        http.stop(app)
+        return http.json({ok: true, message: "shutting down"})
+    })
+    http.get(app, "/api/sources", handle_sources)
+    http.post(app, "/api/search", handle_search)
+    http.post(app, "/api/search/cancel", func(Dict req): Dict {
+        g_searchCancel.store(1)
+        try { g_provider.cancelAll() } catch e { string _m = eng.errmsg(e) }
+        return http.json({ok: true, cancelled: true})
+    })
+    http.post(app, "/api/probe", handle_probe)
+    http.post(app, "/api/track/url", handle_track_url)
+    http.post(app, "/api/track/lyric", handle_track_lyric)
+    http.post(app, "/api/downloads/one", handle_download_one)
+    http.get(app, "/api/local", handle_local_files)
+    http.post(app, "/api/history/clear", handle_history_clear)
+    http.get(app, "/api/settings", handle_settings_get)
+    http.put(app, "/api/settings", handle_settings_put)
+    http.post(app, "/api/import/parse", handle_import_parse)
+    http.post(app, "/api/library/scan", handle_library_scan)
+}
+
+// ==================== 入口 ====================
+
+main() {
+    int port = 0
+    string pluginPath = ""
+    Array[string] argv = _args()
+    int i = 0
+    while i < argv.len() {
+        string a = argv[i]
+        if a == "--port" and i + 1 < argv.len() {
+            port = _int_or(argv[i + 1], 0)
+            i = i + 2
+            continue
+        }
+        if a == "--token" and i + 1 < argv.len() {
+            g_token = argv[i + 1]
+            i = i + 2
+            continue
+        }
+        if a == "--plugin" and i + 1 < argv.len() {
+            pluginPath = argv[i + 1]
+            i = i + 2
+            continue
+        }
+        if a == "--outdir" and i + 1 < argv.len() {
+            g_defaultOutDir = argv[i + 1]
+            i = i + 2
+            continue
+        }
+        if a == "--cachedir" and i + 1 < argv.len() {
+            g_cacheDir = argv[i + 1]
+            i = i + 2
+            continue
+        }
+        i = i + 1
+    }
+
+    if pluginPath != "" {
+        pluginprov.set_plugin_bin(pluginPath)
+    } else {
+        string rootPlugin = dirs.join(dirs.join(dirs.dirname(dirs.script_dir()), "plugins"), "sources.bin")
+        if files.exists(rootPlugin) {
+            pluginprov.set_plugin_bin(rootPlugin)
+        }
+    }
+
+    g_pluginOk = pluginprov.init_plugin()
+    if g_pluginOk {
+        g_provider = pluginprov.create_plugin_provider()
+        eng.set_provider(g_provider)
+    }
+
+    dlset.DlSettings st = dlset.load()
+    apply_settings_to_engine(st)
+
+    var srv = http.listen("127.0.0.1", port)
+    if not (srv["ok"] as bool) {
+        print(jsons.encode({ready: false, error: srv["err"]}))
+        return
+    }
+    int actualPort = srv["port"] as int
+    var app = http.newApp()
+    register_routes(app)
+
+    Array[SourceInfo] srcs = g_provider.listSources()
+    // 首行标准 JSON 握手信号，供 MyGo 宿主解析实际监听端口
+    print(jsons.encode({
+        ready: true,
+        host: "127.0.0.1",
+        port: actualPort,
+        pluginOk: g_pluginOk,
+        pluginStatus: pluginprov.plugin_status(),
+        sources: srcs.len()
+    }))
+
+    http.run(srv, app)
+}
