@@ -116,3 +116,58 @@ func TestEndToEndSearchStreamDownloadSettings(t *testing.T) {
 	t.Logf("Concurrent fastLane OK in %v while searchLane was busy", elapsed)
 	<-searchDone
 }
+
+func TestSearchPreemptionMidFlight(t *testing.T) {
+	mgr := NewManager()
+	if err := mgr.Start(); err != nil {
+		t.Fatalf("start sidecar: %v", err)
+	}
+	defer mgr.Shutdown()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	// Start a slow multi-source search in the background to keep searchLane busy.
+	firstDone := make(chan error, 1)
+	go func() {
+		_, _, err := mgr.Forward(ctx, http.MethodPost, "/api/search", `{"keyword":"周杰伦","sources":["netease","kugou","qq"],"limit":10,"probe":true,"probeBudget":5000}`)
+		firstDone <- err
+	}()
+
+	// Wait briefly so the first search is definitely in-flight on searchLane.
+	time.Sleep(250 * time.Millisecond)
+
+	// Immediately issue a new search for a different keyword while the first is still running.
+	t0 := time.Now()
+	st, body, err := mgr.Forward(ctx, http.MethodPost, "/api/search", `{"keyword":"稻香","sources":["kuwo"],"limit":5,"probe":true,"probeBudget":5000}`)
+	elapsed := time.Since(t0)
+	if err != nil || st != 200 {
+		t.Fatalf("preempting search failed: st=%d err=%v body=%s", st, err, body)
+	}
+	var sr struct {
+		OK      bool   `json:"ok"`
+		Keyword string `json:"keyword"`
+		Items   []struct {
+			Name string `json:"name"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(body), &sr); err != nil || !sr.OK || sr.Keyword != "稻香" || len(sr.Items) == 0 {
+		t.Fatalf("unexpected preempted search result: %s", body)
+	}
+	if elapsed > 8*time.Second {
+		t.Fatalf("preempting search was too slow (blocked by old search?): %v", elapsed)
+	}
+	t.Logf("Preempting search succeeded in %v with %d items (first=%q)", elapsed, len(sr.Items), sr.Items[0].Name)
+
+	// First search must have been cancelled quickly rather than running to completion.
+	select {
+	case firstErr := <-firstDone:
+		if firstErr == nil {
+			t.Logf("first search finished before preemption took effect")
+		} else {
+			t.Logf("first search aborted as expected: %v", firstErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("first search was not cancelled promptly")
+	}
+}

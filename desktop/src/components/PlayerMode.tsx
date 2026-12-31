@@ -35,6 +35,7 @@ interface PlayerModeProps {
   keyword: string;
   onKeywordChange: (v: string) => void;
   searching: boolean;
+  searchingKeyword?: string;
   searchResults: SearchTrack[];
   onSearch: (kw?: string) => void;
   onCancelSearch: () => void;
@@ -63,6 +64,7 @@ export const PlayerMode: React.FC<PlayerModeProps> = ({
   keyword,
   onKeywordChange,
   searching,
+  searchingKeyword,
   searchResults,
   onSearch,
   onCancelSearch,
@@ -514,11 +516,18 @@ export const PlayerMode: React.FC<PlayerModeProps> = ({
                 <input
                   value={keyword}
                   onChange={(e) => onKeywordChange(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      setSelectedArtist("");
+                      onSearch();
+                    }
+                  }}
                   placeholder="搜索歌曲、歌手或专辑（聚合多音源无损）..."
                   className="w-full rounded-xl border border-[#E4E4E7] bg-white py-2.5 pr-4 pl-10 text-sm text-[#09090B] shadow-xs outline-none transition focus:border-[#E11D48] focus:ring-2 focus:ring-[#E11D48]/15"
                 />
               </div>
-              {searching ? (
+              {searching && (!keyword.trim() || keyword.trim() === (searchingKeyword || "")) ? (
                 <button
                   key="player-stop-btn"
                   type="button"

@@ -77,6 +77,7 @@ export function App() {
   const searchAbortRef = useRef<AbortController | null>(null);
   const [keyword, setKeyword] = useState("周杰伦");
   const [searching, setSearching] = useState(false);
+  const [searchingKeyword, setSearchingKeyword] = useState("");
   const [probing, setProbing] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchTrack[]>([]);
   const [sources, setSources] = useState<SourceInfo[]>([]);
@@ -233,6 +234,7 @@ export function App() {
       searchAbortRef.current = null;
     }
     setSearching(false);
+    setSearchingKeyword("");
     setStatusMessage("已取消搜索");
     showToast("已中断搜索");
     if (client) {
@@ -251,6 +253,7 @@ export function App() {
       const ctrl = new AbortController();
       searchAbortRef.current = ctrl;
       setSearching(true);
+      setSearchingKeyword(q);
       setSearchResults([]);
 
       const order = ["kuwo", "netease", "kugou", "qq", "yinyueku", "migu"];
@@ -318,6 +321,7 @@ export function App() {
         if (searchAbortRef.current === ctrl) {
           searchAbortRef.current = null;
           setSearching(false);
+          setSearchingKeyword("");
         }
       }
     },
@@ -649,6 +653,7 @@ export function App() {
             keyword={keyword}
             onKeywordChange={setKeyword}
             searching={searching}
+            searchingKeyword={searchingKeyword}
             searchResults={searchResults}
             onSearch={handleSearch}
             onCancelSearch={handleCancelSearch}
@@ -697,6 +702,7 @@ export function App() {
             keyword={keyword}
             onKeywordChange={setKeyword}
             searching={searching}
+            searchingKeyword={searchingKeyword}
             probing={probing}
             searchResults={searchResults}
             sources={sources}

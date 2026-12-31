@@ -10,67 +10,6 @@ permissions:
   contents: write
 
 jobs:
-  build-macos:
-    name: Build macOS (arm64)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: desktop/go.mod
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Build headless Leno runtime (macOS arm64)
-        run: |
-          cd macos
-          export LENO_MAC_ARCH="arm64"
-          export MACOSX_DEPLOYMENT_TARGET=15.0
-          mkdir -p logs work deps src native/history
-          bash scripts/sources.sh
-          git -C src/LenoLang fetch origin main --depth 1
-          git -C src/LenoLang checkout FETCH_HEAD
-          mkdir -p work/build/leno_module work/src work/lib
-          rsync -a --delete --exclude='.git' src/LenoLang/src/ work/src/
-          cp src/LenoLang/sources_*.txt work/
-          rsync -a --delete src/LenoLang/build/leno_module/ work/build/leno_module/
-          python3 scripts/compiler.py
-          ref=src/port-reference/native-src
-          out=work/lib
-          clang -arch arm64 -dynamiclib -O2 -install_name "@rpath/crypto_native.dylib" -o "$out/crypto_native.dylib" -fvisibility=hidden "$ref/LenoCrypto/src/crypto_native.c"
-          clang -arch arm64 -dynamiclib -O2 -install_name "@rpath/image_native.dylib" -o "$out/image_native.dylib" -fvisibility=hidden "$ref/LenoImage/src/image_native.c"
-          clang -arch arm64 -dynamiclib -O2 -install_name "@rpath/zlib_native.dylib" -o "$out/zlib_native.dylib" native/zlib_native.c -lz
-          clang -arch arm64 -dynamiclib -O2 -install_name "@rpath/miniaudio.dylib" -o "$out/miniaudio.dylib" native/history/miniaudio_dll.c -lpthread -framework CoreAudio -framework AudioToolbox -framework CoreFoundation
-          mkdir -p work/build/leno_module/LenoMusic/lib/mac work/build/leno_module/LenoCrypto/lib/mac work/build/leno_module/LenoImage/lib/mac work/build/leno_module/LenoZlib/lib/mac work/build/leno_module/LenoSDL3/lib/mac
-          cp "$out/miniaudio.dylib" work/build/leno_module/LenoMusic/lib/mac/
-          cp "$out/crypto_native.dylib" work/build/leno_module/LenoCrypto/lib/mac/
-          cp "$out/image_native.dylib" work/build/leno_module/LenoImage/lib/mac/
-          cp "$out/zlib_native.dylib" work/build/leno_module/LenoZlib/lib/mac/
-          cp src/LenoLang/build/leno_module/LenoSDL3/lib/mac/sdl3_native.dylib work/build/leno_module/LenoSDL3/lib/mac/
-          rm -f work/build/leno_module/LenoWeb/lib/mac/libcurl.dylib
-
-      - name: Test and stage Leno Sidecar
-        run: |
-          python3 sidecar/tests/test_http_api.py
-          bash sidecar/build_sidecar.sh
-
-      - name: Build MyGo app (macOS arm64)
-        working-directory: desktop
-        run: |
-          bun install
-          go test ./internal/store/...
-          bun run build -- -platform darwin/arm64
-
-      - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: LenoMusic-macos-arm64
-          path: desktop/build/darwin-arm64/**
-
   build-windows:
     name: Build Windows (amd64)
     runs-on: windows-latest
@@ -132,7 +71,7 @@ jobs:
 
   publish-release:
     name: Create Draft Release
-    needs: [build-macos, build-windows]
+    needs: [build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -146,7 +85,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s globstar nullglob
-          files=(release-artifacts/**/*.{dmg,exe,zip,msi})
+          files=(release-artifacts/**/*.{exe,zip,msi})
           if [ ${#files[@]} -eq 0 ]; then
             files=(release-artifacts/**/*)
           fi

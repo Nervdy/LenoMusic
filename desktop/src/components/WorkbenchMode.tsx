@@ -11,6 +11,7 @@ interface WorkbenchModeProps {
   keyword: string;
   onKeywordChange: (v: string) => void;
   searching: boolean;
+  searchingKeyword?: string;
   probing: boolean;
   searchResults: SearchTrack[];
   sources: SourceInfo[];
@@ -44,6 +45,7 @@ export const WorkbenchMode: React.FC<WorkbenchModeProps> = ({
   keyword,
   onKeywordChange,
   searching,
+  searchingKeyword,
   probing,
   searchResults,
   sources,
@@ -138,12 +140,19 @@ export const WorkbenchMode: React.FC<WorkbenchModeProps> = ({
           <input
             value={keyword}
             onChange={(e) => onKeywordChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                setCheckedKeys(new Set());
+                onSearch();
+              }
+            }}
             placeholder="输入歌名 / 歌手..."
             className="w-full bg-transparent text-[13px] text-[#09090B] outline-none"
           />
         </div>
 
-        {searching ? (
+        {searching && (!keyword.trim() || keyword.trim() === (searchingKeyword || "")) ? (
           <button
             key="wb-stop-btn"
             type="button"

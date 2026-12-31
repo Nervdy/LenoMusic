@@ -49,6 +49,7 @@ type lane struct {
 	startMu       sync.Mutex
 	mu            sync.RWMutex
 	cmd           *exec.Cmd
+	waitDone      chan struct{}
 	exited        bool
 	baseURL       string
 	handshake     Handshake
@@ -66,6 +67,15 @@ type Manager struct {
 
 	fastLane   *lane
 	searchLane *lane
+
+	// Search preemption state: Leno HTTP sidecar is single-threaded per lane, so an
+	// in-flight /api/search blocks searchLane until completion. Tracking the active
+	// search generation lets us abort stale Go HTTP calls and recycle searchLane
+	// immediately when the user cancels or starts a new search mid-flight.
+	searchMu       sync.Mutex
+	searchGen      uint64
+	searchInFlight int
+	searchCancel   context.CancelFunc
 }
 
 func NewManager() *Manager {
@@ -240,14 +250,16 @@ func (m *Manager) startLane(l *lane) error {
 			l.setErr(e)
 			return e
 		}
+		done := make(chan struct{})
 		l.mu.Lock()
 		l.cmd = cmd
+		l.waitDone = done
 		l.exited = false
 		l.handshake = h
 		l.baseURL = fmt.Sprintf("http://127.0.0.1:%d", h.Port)
 		l.lastErr = ""
 		l.mu.Unlock()
-		go func(c *exec.Cmd) {
+		go func(c *exec.Cmd, ch chan struct{}) {
 			_ = c.Wait()
 			l.mu.Lock()
 			if l.cmd == c {
@@ -255,7 +267,8 @@ func (m *Manager) startLane(l *lane) error {
 				l.baseURL = ""
 			}
 			l.mu.Unlock()
-		}(cmd)
+			close(ch)
+		}(cmd, done)
 		return nil
 	case e := <-errCh:
 		_ = cmd.Process.Kill()
@@ -281,7 +294,9 @@ func (l *lane) shutdown(client *http.Client, tok string) {
 	l.mu.Lock()
 	url := l.baseURL
 	cmd := l.cmd
+	done := l.waitDone
 	l.cmd = nil
+	l.waitDone = nil
 	l.baseURL = ""
 	l.exited = true
 	l.mu.Unlock()
@@ -296,14 +311,13 @@ func (l *lane) shutdown(client *http.Client, tok string) {
 		cancel()
 	}
 	if cmd != nil && cmd.Process != nil {
-		done := make(chan struct{})
-		go func() {
-			_ = cmd.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(1500 * time.Millisecond):
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(1500 * time.Millisecond):
+				_ = cmd.Process.Kill()
+			}
+		} else {
 			_ = cmd.Process.Kill()
 		}
 	}
@@ -421,9 +435,127 @@ func (m *Manager) pickLane(path string) *lane {
 	return m.fastLane
 }
 
+// killLaneIfGen kills a lane process only if searchGen still matches expectedGen,
+// preventing a superseded search from killing a newer search's freshly started lane.
+func (m *Manager) killLaneIfGen(l *lane, expectedGen uint64) {
+	l.startMu.Lock()
+	defer l.startMu.Unlock()
+
+	m.searchMu.Lock()
+	stillCurrent := m.searchGen == expectedGen
+	m.searchMu.Unlock()
+	if !stillCurrent {
+		return
+	}
+
+	l.mu.Lock()
+	oldCmd := l.cmd
+	l.cmd = nil
+	l.baseURL = ""
+	l.exited = true
+	l.lastStartTime = time.Time{}
+	l.mu.Unlock()
+
+	if oldCmd != nil && oldCmd.Process != nil {
+		_ = oldCmd.Process.Kill()
+	}
+}
+
+// CancelSearch aborts any in-flight /api/search request and, if searchLane is busy,
+// kills the blocked searchLane and warms up a fresh process asynchronously.
+func (m *Manager) CancelSearch() {
+	m.searchMu.Lock()
+	m.searchGen++
+	gen := m.searchGen
+	cancel := m.searchCancel
+	m.searchCancel = nil
+	busy := m.searchInFlight > 0
+	m.searchMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if busy {
+		m.killLaneIfGen(m.searchLane, gen)
+		go func() {
+			_ = m.startLane(m.searchLane)
+		}()
+	}
+}
+
+// forwardSearch handles /api/search with single-flight preemption: if a previous
+// search is still blocking searchLane, it cancels the stale Go request and recycles
+// searchLane immediately so the new search runs on a clean process.
+func (m *Manager) forwardSearch(ctx context.Context, method, path, bodyJSON string) (int, string, error) {
+	reqCtx, cancel := context.WithCancel(ctx)
+
+	m.searchMu.Lock()
+	m.searchGen++
+	myGen := m.searchGen
+	prevCancel := m.searchCancel
+	m.searchCancel = cancel
+	needRecycle := m.searchInFlight > 0
+	m.searchInFlight++
+	m.searchMu.Unlock()
+
+	defer func() {
+		cancel()
+		m.searchMu.Lock()
+		m.searchInFlight--
+		if m.searchGen == myGen {
+			m.searchCancel = nil
+		}
+		m.searchMu.Unlock()
+	}()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+	if needRecycle {
+		m.killLaneIfGen(m.searchLane, myGen)
+	}
+	if reqCtx.Err() != nil {
+		return 499, `{"ok":false,"cancelled":true}`, reqCtx.Err()
+	}
+
+	l := m.searchLane
+	l.mu.RLock()
+	alive := l.baseURL != "" && !l.exited
+	l.mu.RUnlock()
+	if !alive {
+		if err := m.startLane(l); err != nil {
+			return 503, "", err
+		}
+	}
+	if reqCtx.Err() != nil {
+		return 499, `{"ok":false,"cancelled":true}`, reqCtx.Err()
+	}
+
+	status, body, err := m.forwardToLane(reqCtx, l, method, path, bodyJSON)
+	if err != nil && reqCtx.Err() == nil {
+		l.mu.RLock()
+		dead := l.exited || l.baseURL == ""
+		l.mu.RUnlock()
+		if dead {
+			if restartErr := m.startLane(l); restartErr == nil {
+				return m.forwardToLane(reqCtx, l, method, path, bodyJSON)
+			}
+		}
+	}
+	return status, body, err
+}
+
 // Forward routes each API path to its dedicated lane (search vs fast-interactive).
 // Only restarts a lane if its process has actually exited.
 func (m *Manager) Forward(ctx context.Context, method, path, bodyJSON string) (int, string, error) {
+	if path == "/api/search/cancel" {
+		m.CancelSearch()
+		return http.StatusOK, `{"ok":true,"cancelled":true}`, nil
+	}
+	if path == "/api/search" {
+		return m.forwardSearch(ctx, method, path, bodyJSON)
+	}
+
 	l := m.pickLane(path)
 	l.mu.RLock()
 	alive := l.baseURL != "" && !l.exited
