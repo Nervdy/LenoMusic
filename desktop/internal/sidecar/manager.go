@@ -118,8 +118,10 @@ func (m *Manager) resolvePaths() (binPath, targetPath, pluginPath, workDir strin
 	platDir := fmt.Sprintf("%s-%s", runtime.GOOS, runtime.GOARCH)
 
 	packagedRoots := []string{
+		exeDir,
 		filepath.Join(exeDir, "..", "Resources"),
 		filepath.Join(exeDir, "resources"),
+		cwd,
 		filepath.Join(cwd, "resources"),
 		filepath.Join(cwd, "..", "..", "resources"),
 	}
