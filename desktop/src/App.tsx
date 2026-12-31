@@ -65,9 +65,27 @@ const DEFAULT_SETTINGS: SidecarSettings = {
   conflict: "skip",
 };
 
+function isSameRuntime(a: RuntimeStatus | null, b: RuntimeStatus | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.started === b.started &&
+    a.sidecarUrl === b.sidecarUrl &&
+    a.sidecarToken === b.sidecarToken &&
+    a.mediaBaseUrl === b.mediaBaseUrl &&
+    a.pluginOk === b.pluginOk &&
+    a.pluginStatus === b.pluginStatus &&
+    a.sourcesCount === b.sourcesCount &&
+    a.lastError === b.lastError
+  );
+}
+
 export function App() {
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
-  const client = useMemo(() => (runtime?.started ? new SidecarClient(runtime) : null), [runtime]);
+  const client = useMemo(
+    () => (runtime?.started ? new SidecarClient(runtime) : null),
+    [runtime?.started, runtime?.sidecarToken, runtime?.mediaBaseUrl]
+  );
 
   const [mode, setMode] = useState<AppMode>("player");
   const [modal, setModal] = useState<ActiveModal>(null);
@@ -160,9 +178,12 @@ export function App() {
     [client]
   );
 
-  // 初始化连接 MyGo + Leno Sidecar
+  // 初始化连接 MyGo + Leno Sidecar（仅挂载时执行一次，避免因 client/refreshLocalFiles 变化陷入死循环）
   useEffect(() => {
     let alive = true;
+    const updateRuntimeIfChanged = (rt: RuntimeStatus) => {
+      setRuntime((prev) => (isSameRuntime(prev, rt) ? prev : rt));
+    };
     async function boot() {
       try {
         const [rt, savedMode] = await Promise.all([
@@ -170,7 +191,7 @@ export function App() {
           MusicStoreService.getPref("app_mode", "player"),
         ]);
         if (!alive) return;
-        setRuntime(rt);
+        updateRuntimeIfChanged(rt);
         if (savedMode === "player" || savedMode === "workbench") {
           setMode(savedMode);
         }
@@ -207,16 +228,17 @@ export function App() {
       if (!alive) return;
       try {
         const rt = await AppService.getRuntimeInfo();
-        if (alive) setRuntime(rt);
+        if (alive) updateRuntimeIfChanged(rt);
       } catch {
         // ignore
       }
-    }, 5000);
+    }, 15000);
     return () => {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [refreshStore, refreshLocalFiles]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const switchMode = async (next: AppMode) => {
     setMode(next);
