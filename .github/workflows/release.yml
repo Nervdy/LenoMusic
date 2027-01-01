@@ -29,8 +29,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          git clone --depth 1 https://github.com/cheng8214/LenoLang.git win_leno
+          # Pin LenoLang to the exact commit whose .lenm module ABI matches plugins/sources.bin.
+          $lenoCommit = "da0ec107fc77330d5504fae224261f35a9851668"
+          New-Item -ItemType Directory -Force -Path win_leno | Out-Null
           Push-Location win_leno
+          git init
+          git remote add origin https://github.com/cheng8214/LenoLang.git
+          git fetch --depth 1 origin $lenoCommit
+          git checkout FETCH_HEAD
           cmd /c build.bat
 
           # Statically link libgcc/libwinpthread into leno_vm.exe so clean Windows machines
