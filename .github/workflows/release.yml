@@ -32,6 +32,12 @@ jobs:
           git clone --depth 1 https://github.com/cheng8214/LenoLang.git win_leno
           Push-Location win_leno
           cmd /c build.bat
+
+          # Statically link libgcc/libwinpthread into leno_vm.exe so clean Windows machines
+          # without MinGW installed never fail with missing libwinpthread-1.dll.
+          $vmBat = Get-Content "build_vm.bat" -Raw
+          $vmBat = $vmBat -replace '-lws2_32', '-static -lws2_32'
+          Set-Content "build_vm.bat" -Value $vmBat -Encoding ASCII
           cmd /c build_vm.bat
           Pop-Location
 
@@ -53,6 +59,55 @@ jobs:
             if (Test-Path "win_leno\build\leno_module\$m") {
               Copy-Item "win_leno\build\leno_module\$m" "$platDst\leno_module\$m" -Recurse -Force
             }
+          }
+
+      - name: Smoke-test Windows sidecar in clean PATH (no MinGW)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vm = (Resolve-Path "desktop\resources\windows-amd64\sidecar\leno_vm.exe").Path
+          $lenb = (Resolve-Path "desktop\resources\sidecar\musicdl_server.lenb").Path
+          $plug = (Resolve-Path "desktop\resources\sidecar\plugins\sources.bin").Path
+          $workDir = Split-Path $vm -Parent
+
+          $oldPath = $env:PATH
+          try {
+            $env:PATH = "C:\Windows\System32;C:\Windows"
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $vm
+            $psi.Arguments = "`"$lenb`" --port 0 --token smoketest --plugin `"$plug`""
+            $psi.WorkingDirectory = $workDir
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $lineTask = $p.StandardOutput.ReadLineAsync()
+            if (-not $lineTask.Wait(15000)) {
+              $p.Kill()
+              throw "leno_vm.exe handshake timed out in clean PATH"
+            }
+            $line = $lineTask.Result
+            $errOut = ""
+            if ([string]::IsNullOrWhiteSpace($line)) {
+              $p.WaitForExit(3000) | Out-Null
+              $errOut = $p.StandardError.ReadToEnd()
+              throw "leno_vm.exe produced no handshake (exit=$($p.ExitCode)): $errOut"
+            }
+            Write-Host "Sidecar handshake: $line"
+            $h = $line | ConvertFrom-Json
+            if (-not $h.ready -or -not $h.pluginOk -or $h.port -le 0) {
+              $p.Kill()
+              throw "Sidecar handshake invalid: $line"
+            }
+            try {
+              Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$($h.port)/api/shutdown" -Headers @{ Authorization = "Bearer smoketest" } -Body "{}" -ContentType "application/json" -TimeoutSec 5 | Out-Null
+            } catch {
+              $p.Kill()
+            }
+            $p.WaitForExit(5000) | Out-Null
+          } finally {
+            $env:PATH = $oldPath
           }
 
       - name: Build MyGo app (Windows amd64)

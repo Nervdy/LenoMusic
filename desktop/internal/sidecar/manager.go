@@ -204,6 +204,7 @@ func (m *Manager) startLane(l *lane) error {
 
 	cmd := exec.Command(binPath, args...)
 	cmd.Dir = workDir
+	configureCmd(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		l.setErr(err)
