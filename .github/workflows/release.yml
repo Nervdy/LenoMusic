@@ -64,10 +64,20 @@ jobs:
           foreach ($m in $mods) {
             if (Test-Path "win_leno\build\leno_module\$m") {
               Copy-Item "win_leno\build\leno_module\$m" "$platDst\leno_module\$m" -Recurse -Force
+              # Also place every module's Windows native DLL directly next to leno_vm.exe
+              # so ffi.load() step 2e (exe_dir/<filename>) finds them on clean user machines
+              # where the CI build-time source_path (win_leno\build\leno_module\...) does not exist.
+              Get-ChildItem "win_leno\build\leno_module\$m" -Recurse -Filter "*.dll" -File | ForEach-Object {
+                Copy-Item $_.FullName (Join-Path $platDst $_.Name) -Force
+              }
             }
           }
 
-      - name: Smoke-test Windows sidecar in clean PATH (no MinGW)
+          # Delete win_leno before smoke-testing so ffi.load cannot accidentally fall back
+          # to the CI build-time absolute paths embedded in musicdl_server.lenb.
+          Remove-Item -Recurse -Force win_leno
+
+      - name: Smoke-test Windows sidecar in clean PATH (no MinGW, no build dir)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"

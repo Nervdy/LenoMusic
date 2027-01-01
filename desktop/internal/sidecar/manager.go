@@ -222,8 +222,23 @@ func (m *Manager) startLane(l *lane) error {
 		return fmt.Errorf("启动 sidecar(%s) 失败: %w", l.name, err)
 	}
 
+	var stderrMu sync.Mutex
+	var stderrBuf strings.Builder
 	go func() {
-		_, _ = io.Copy(io.Discard, stderr)
+		buf := make([]byte, 1024)
+		for {
+			n, rerr := stderr.Read(buf)
+			if n > 0 {
+				stderrMu.Lock()
+				if stderrBuf.Len() < 2048 {
+					stderrBuf.Write(buf[:n])
+				}
+				stderrMu.Unlock()
+			}
+			if rerr != nil {
+				return
+			}
+		}
 	}()
 
 	doneCh := make(chan Handshake, 1)
@@ -240,6 +255,13 @@ func (m *Manager) startLane(l *lane) error {
 			doneCh <- h
 			for scanner.Scan() {
 			}
+			return
+		}
+		stderrMu.Lock()
+		se := strings.TrimSpace(stderrBuf.String())
+		stderrMu.Unlock()
+		if se != "" {
+			errCh <- fmt.Errorf("sidecar(%s) 未输出握手信息: %s", l.name, se)
 			return
 		}
 		errCh <- fmt.Errorf("sidecar(%s) 未输出握手信息", l.name)
