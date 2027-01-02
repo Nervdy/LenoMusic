@@ -439,7 +439,7 @@ export func slice_rows(Array[Array[string]] rows, int k): Array[Array[Array[stri
 //   ⚠ 时长 < 60s 的不判（真·短歌/间奏，试听片段一般是从长歌里截的 ✓）
 //   ⚠ 时长未知（0）不判（宁可不杀，也不误伤 ✓）
 export func trial_clip(Array[string] row): bool {
-    int d = _int(srow.rowduration(row))
+    int d = parsing.at_int(row, srow.F_DURATION, 0)
     int b = srow.rowbytes(row)
     if d < 60 or b <= 0 { return false }
     int minbps = 5500

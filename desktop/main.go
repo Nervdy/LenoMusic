@@ -2,16 +2,33 @@ package main
 
 import (
 	"log"
+	"os"
 
 	"desktop/internal/services"
 	"desktop/internal/sidecar"
 	"desktop/internal/store"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/protocol"
 )
 
 func main() {
+	// During `mygo generate` / `mygo build`, MyGo runs the binary with MYGO_GENERATE set
+	// solely to reflect bound services and emit src/mygo.ts; skip DB & sidecar side effects.
+	if os.Getenv("MYGO_GENERATE") != "" {
+		mygo.Bind(
+			&services.AppService{},
+			&services.MusicStoreService{},
+		)
+		if err := mygo.App.Run(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	if !mygo.App.RequestSingleInstanceLock() {
+		return
+	}
+
 	dbPath, err := store.DefaultDBPath()
 	if err != nil {
 		log.Fatalf("resolve db path: %v", err)
@@ -23,25 +40,33 @@ func main() {
 	defer db.Close()
 
 	mgr := sidecar.NewManager()
-	if err := mgr.Start(); err != nil {
-		log.Printf("warning: sidecar failed to start: %v", err)
-	}
 	defer mgr.Shutdown()
 
-	if err := protocol.Handle("lenomedia", mgr.MediaHandler()); err != nil {
-		log.Printf("warning: register lenomedia protocol failed: %v", err)
-	}
-
 	mygo.Bind(
-		&services.AppService{Sidecar: mgr},
+		&services.AppService{Sidecar: mgr, DB: db},
 		&services.MusicStoreService{DB: db},
 	)
 
-	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
+	mygo.App.OnSecondInstance(func(_ []string, _ string) {
+		for _, w := range mygo.Windows() {
+			w.Show()
+			w.Focus()
+		}
+	})
+
+	mygo.App.OnQuit(func() {
 		mgr.Shutdown()
+		_ = db.Close()
 	})
 
 	mygo.App.WhenReady(func() {
+		// Launch sidecar asynchronously so the window renders immediately without blocking up to 15s.
+		go func() {
+			if err := mgr.Start(); err != nil {
+				log.Printf("warning: sidecar failed to start: %v", err)
+			}
+		}()
+
 		mygo.NewWindow(mygo.WindowOptions{
 			Title:           "LenoMusic",
 			Width:           1220,

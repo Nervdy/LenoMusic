@@ -4,7 +4,22 @@ import { bind } from "mygo-runtime";
 
 // ---- Types ----
 
-export interface DownloadParams {
+export interface DownloadHistoryItem {
+  id: number;
+  src: string;
+  trackId: string;
+  name: string;
+  artist: string;
+  album: string;
+  ext: string;
+  sizeText: string;
+  path: string;
+  ok: boolean;
+  message: string;
+  createdAt: number;
+}
+
+export interface DownloadTrackRequest {
   id: string;
   src: string;
   name: string;
@@ -18,16 +33,40 @@ export interface DownloadParams {
   mode: string;
   wantLyric: boolean;
   lyricOnly: boolean;
+  cover: boolean;
+  coverUrl: string;
 }
 
-export interface DownloadResult {
+export interface DownloadTrackResult {
   ok: boolean;
   path: string;
   bytes: number;
   sizetext: string;
   lyricBytes: number;
+  coverPath?: string;
   status: string;
   error?: string;
+}
+
+export interface LocalAudioFile {
+  path: string;
+  filename: string;
+  name: string;
+  artist: string;
+  ext: string;
+  bytes: number;
+  sizetext: string;
+  mtime: number;
+}
+
+/** LocalFilesResult holds Go-scanned local downloaded/cached audio files and SQLite download history. */
+export interface LocalFilesResult {
+  ok: boolean;
+  outdir: string;
+  cachedir: string;
+  downloaded: LocalAudioFile[];
+  cached: LocalAudioFile[];
+  history: DownloadHistoryItem[];
 }
 
 export interface Playlist {
@@ -41,14 +80,16 @@ export interface Playlist {
 
 export interface RuntimeStatus {
   sidecarUrl: string;
-  sidecarToken: string;
   mediaBaseUrl: string;
   pluginOk: boolean;
   pluginStatus: string;
   sourcesCount: number;
   started: boolean;
-  lastError?: string;
+  fastAlive: boolean;
+  searchAlive: boolean;
+  lastError: string;
   os: string;
+  platform: string;
   arch: string;
   version: string;
 }
@@ -80,35 +121,49 @@ export interface TrackItem {
 
 // ---- Services ----
 
-/** AppService bridges native desktop APIs and Sidecar runtime metadata to the web frontend. */
+/** AppService bridges native desktop APIs, SQLite download history, and Sidecar runtime to the web frontend. */
 export const AppService = {
-  /** DownloadTrack downloads audio natively via Go net/http using Sidecar-resolved URLs. */
-  downloadTrack: bind<[DownloadParams], DownloadResult>("AppService.DownloadTrack", (req: DownloadParams) => [req]),
-  /** GetRuntimeInfo returns connection details for the Leno HTTP Sidecar and media proxy. */
+  /**
+   * DownloadTrack downloads audio natively via Go net/http using Sidecar-resolved URLs & headers,
+   * and persists non-cache downloads into SQLite download_history.
+   */
+  downloadTrack: bind<[DownloadTrackRequest], DownloadTrackResult>("AppService.DownloadTrack", (req: DownloadTrackRequest) => [req]),
+  /** GetRuntimeInfo is a compatibility alias for GetRuntimeStatus. */
   getRuntimeInfo: bind<[], RuntimeStatus>("AppService.GetRuntimeInfo", () => []),
-  /** OpenDirectory ensures the directory exists and opens it in Finder / Explorer. */
+  /** GetRuntimeStatus returns connection details and lane health for the Leno Sidecar and media proxy. */
+  getRuntimeStatus: bind<[], RuntimeStatus>("AppService.GetRuntimeStatus", () => []),
+  /** ListLocalFiles scans outDir and cacheDir natively in Go and returns them alongside SQLite download history. */
+  listLocalFiles: bind<[string, string], LocalFilesResult>("AppService.ListLocalFiles", (outDir: string, cacheDir: string) => [outDir, cacheDir]),
+  /** OpenDirectory ensures the directory exists, verifies it is a real directory, and opens it in Finder / Explorer. */
   openDirectory: bind<[string], void>("AppService.OpenDirectory", (dir: string) => [dir]),
   /** PickDirectory opens a native directory chooser dialog. */
   pickDirectory: bind<[string], string>("AppService.PickDirectory", (title: string) => [title]),
-  /** RevealPath opens the file manager and highlights the given file or folder. */
+  /** ReadLocalLyric reads a sibling .lrc or .lrcx file next to an allowed local audio file. */
+  readLocalLyric: bind<[string], string>("AppService.ReadLocalLyric", (audioPath: string) => [audioPath]),
+  /** RestartSidecar restarts the Leno Sidecar runtime and returns the refreshed status. */
+  restartSidecar: bind<[], RuntimeStatus>("AppService.RestartSidecar", () => []),
+  /** RevealPath opens the file manager and highlights an existing file or folder. */
   revealPath: bind<[string], void>("AppService.RevealPath", (path: string) => [path]),
   /**
    * SidecarRequest forwards an HTTP call to the local Leno Sidecar over Go net/http,
-   * bypassing WKWebView CORS / ATS / Mixed-Content restrictions.
+   * bypassing WebView CORS / ATS / Mixed-Content restrictions.
    */
   sidecarRequest: bind<[string, string, string], SidecarResponse>("AppService.SidecarRequest", (method: string, path: string, bodyJSON: string) => [method, path, bodyJSON]),
   /** UpdateNowPlaying updates the OS media controls / Now Playing widget. */
   updateNowPlaying: bind<[string, string, string, boolean, number, number], void>("AppService.UpdateNowPlaying", (title: string, artist: string, album: string, playing: boolean, durationSec: number, posSec: number) => [title, artist, album, playing, durationSec, posSec]),
 } as const;
 
-/** MusicStoreService exposes local favorites, custom playlists, recent plays, and UI preferences. */
+/** MusicStoreService exposes local favorites, custom playlists, recent plays, UI preferences, and download history. */
 export const MusicStoreService = {
   addRecent: bind<[TrackItem], void>("MusicStoreService.AddRecent", (track: TrackItem) => [track]),
   addTrackToPlaylist: bind<[number, TrackItem], void>("MusicStoreService.AddTrackToPlaylist", (playlistID: number, track: TrackItem) => [playlistID, track]),
+  clearDownloadHistory: bind<[], void>("MusicStoreService.ClearDownloadHistory", () => []),
   createPlaylist: bind<[string, string], Playlist>("MusicStoreService.CreatePlaylist", (name: string, desc: string) => [name, desc]),
   deletePlaylist: bind<[number], void>("MusicStoreService.DeletePlaylist", (id: number) => [id]),
   getPlaylistTracks: bind<[number], TrackItem[]>("MusicStoreService.GetPlaylistTracks", (playlistID: number) => [playlistID]),
   getPref: bind<[string, string], string>("MusicStoreService.GetPref", (key: string, fallback: string) => [key, fallback]),
+  getPrefs: bind<[], Record<string, string>>("MusicStoreService.GetPrefs", () => []),
+  listDownloadHistory: bind<[number], DownloadHistoryItem[]>("MusicStoreService.ListDownloadHistory", (limit: number) => [limit]),
   listFavorites: bind<[], TrackItem[]>("MusicStoreService.ListFavorites", () => []),
   listPlaylists: bind<[], Playlist[]>("MusicStoreService.ListPlaylists", () => []),
   listRecent: bind<[], TrackItem[]>("MusicStoreService.ListRecent", () => []),

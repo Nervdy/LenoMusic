@@ -25,10 +25,32 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
+      - name: Resolve single-source release version
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ver = ""
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $ver = "${{ github.ref }}".Substring("refs/tags/v".Length)
+          } else {
+            $cfg = Get-Content "desktop\mygo.config.ts" -Raw
+            if ($cfg -match 'version:\s*"([^"]+)"') {
+              $ver = $Matches[1]
+            } else {
+              $ver = "0.3.0"
+            }
+          }
+          Write-Host "Resolved release version: $ver"
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Prepare headless Leno runtime (Windows x64)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+
           # Pin LenoLang to the exact commit whose .lenm module ABI matches plugins/sources.bin.
           $lenoCommit = "da0ec107fc77330d5504fae224261f35a9851668"
           New-Item -ItemType Directory -Force -Path win_leno | Out-Null
@@ -37,22 +59,45 @@ jobs:
           git remote add origin https://github.com/cheng8214/LenoLang.git
           git fetch --depth 1 origin $lenoCommit
           git checkout FETCH_HEAD
+
           cmd /c build.bat
+          if ($LASTEXITCODE -ne 0) {
+            throw "build.bat failed with exit code $LASTEXITCODE"
+          }
 
           # Statically link libgcc/libwinpthread into leno_vm.exe so clean Windows machines
           # without MinGW installed never fail with missing libwinpthread-1.dll.
           $vmBat = Get-Content "build_vm.bat" -Raw
-          $vmBat = $vmBat -replace '-lws2_32', '-static -lws2_32'
-          Set-Content "build_vm.bat" -Value $vmBat -Encoding ASCII
+          if ($vmBat -notmatch '-lws2_32') {
+            throw "build_vm.bat does not contain expected -lws2_32 link flag"
+          }
+          $vmBatPatched = $vmBat -replace '-lws2_32', '-static -lws2_32'
+          if ($vmBatPatched -eq $vmBat) {
+            throw "Failed to inject -static into build_vm.bat"
+          }
+          Set-Content "build_vm.bat" -Value $vmBatPatched -Encoding ASCII
           cmd /c build_vm.bat
+          if ($LASTEXITCODE -ne 0) {
+            throw "build_vm.bat failed with exit code $LASTEXITCODE"
+          }
           Pop-Location
 
           $commonDst = "desktop\resources\sidecar"
           $platDst = "desktop\resources\windows-amd64\sidecar"
+          if (Test-Path $commonDst) { Remove-Item -Recurse -Force $commonDst }
+          if (Test-Path $platDst) { Remove-Item -Recurse -Force $platDst }
           New-Item -ItemType Directory -Force -Path "$commonDst\plugins", "$platDst\leno_module" | Out-Null
+
+          .\win_leno\build\leno.exe --check sidecar\musicdl_server.leno
+          if ($LASTEXITCODE -ne 0) {
+            throw "leno --check sidecar\musicdl_server.leno failed with exit code $LASTEXITCODE"
+          }
 
           Push-Location sidecar
           ..\win_leno\build\leno.exe --no-cache -c musicdl_server.leno
+          if ($LASTEXITCODE -ne 0) {
+            throw "leno compile musicdl_server.leno failed with exit code $LASTEXITCODE"
+          }
           Pop-Location
 
           Copy-Item "sidecar\musicdl_server.lenb" "$commonDst\musicdl_server.lenb" -Force
@@ -61,14 +106,25 @@ jobs:
 
           Copy-Item "win_leno\build\leno_vm.exe" "$platDst\leno_vm.exe" -Force
           $mods = @("LenoHTTP","LenoWeb","LenoCrypto","LenoCompress","LenoMusic","LenoResult","LenoSys","LenoMIME","LenoZlib","LenoImage")
+          $pruneNames = @("test","tests","examples","native",".git",".lenocache")
           foreach ($m in $mods) {
-            if (Test-Path "win_leno\build\leno_module\$m") {
-              Copy-Item "win_leno\build\leno_module\$m" "$platDst\leno_module\$m" -Recurse -Force
-              # Also place every module's Windows native DLL directly next to leno_vm.exe
-              # so ffi.load() step 2e (exe_dir/<filename>) finds them on clean user machines
-              # where the CI build-time source_path (win_leno\build\leno_module\...) does not exist.
-              Get-ChildItem "win_leno\build\leno_module\$m" -Recurse -Filter "*.dll" -File | ForEach-Object {
-                Copy-Item $_.FullName (Join-Path $platDst $_.Name) -Force
+            $srcMod = "win_leno\build\leno_module\$m"
+            if (Test-Path $srcMod) {
+              $dstMod = "$platDst\leno_module\$m"
+              Copy-Item $srcMod $dstMod -Recurse -Force
+
+              # Strip tests, examples, native build sources, and non-Windows platform binaries.
+              Get-ChildItem $dstMod -Recurse -Directory -Force | Where-Object {
+                $pruneNames -contains $_.Name -or $_.FullName -match '[\\/]lib[\\/](mac|linux|android)$'
+              } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+              Get-ChildItem $dstMod -Recurse -File -Force | Where-Object {
+                $_.Extension -in @(".dylib", ".so") -or $_.Name -eq ".DS_Store"
+              } | Remove-Item -Force -ErrorAction SilentlyContinue
+
+              # Move Windows native DLLs next to leno_vm.exe so ffi.load() step 2e (exe_dir/<filename>)
+              # resolves them on clean machines without duplicating DLL copies inside leno_module.
+              Get-ChildItem $dstMod -Recurse -Filter "*.dll" -File | ForEach-Object {
+                Move-Item $_.FullName (Join-Path $platDst $_.Name) -Force
               }
             }
           }
@@ -77,21 +133,99 @@ jobs:
           # to the CI build-time absolute paths embedded in musicdl_server.lenb.
           Remove-Item -Recurse -Force win_leno
 
+      - name: Scan PE import tables for forbidden runtime DLL dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          function Get-PeImportNames([string]$Path) {
+            $bytes = [IO.File]::ReadAllBytes($Path)
+            if ($bytes.Length -lt 0x40) { throw "Invalid PE (too small): $Path" }
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            if ($pe -le 0 -or ($pe + 24) -ge $bytes.Length) { throw "Invalid PE header: $Path" }
+            if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x00004550) { throw "Not a PE binary: $Path" }
+
+            $numSec = [BitConverter]::ToUInt16($bytes, $pe + 6)
+            $optSize = [BitConverter]::ToUInt16($bytes, $pe + 20)
+            $opt = $pe + 24
+            $magic = [BitConverter]::ToUInt16($bytes, $opt)
+            $dd = $opt + $(if ($magic -eq 0x20B) { 112 } else { 96 })
+            $impRva = [BitConverter]::ToUInt32($bytes, $dd + 8)
+            if ($impRva -eq 0) { return @() }
+            $secTab = $opt + $optSize
+
+            function Rva-ToOff([uint32]$Rva) {
+              for ($i = 0; $i -lt $numSec; $i++) {
+                $s = $secTab + $i * 40
+                $va = [BitConverter]::ToUInt32($bytes, $s + 12)
+                $virtSize = [BitConverter]::ToUInt32($bytes, $s + 8)
+                $rawSize = [BitConverter]::ToUInt32($bytes, $s + 16)
+                $raw = [BitConverter]::ToUInt32($bytes, $s + 20)
+                $span = [Math]::Max($virtSize, $rawSize)
+                if ($Rva -ge $va -and $Rva -lt ($va + $span)) { return [int]($Rva - $va + $raw) }
+              }
+              return -1
+            }
+
+            $names = New-Object System.Collections.Generic.List[string]
+            $off = Rva-ToOff $impRva
+            while ($off -ge 0 -and ($off + 20) -le $bytes.Length) {
+              $nameRva = [BitConverter]::ToUInt32($bytes, $off + 12)
+              if ($nameRva -eq 0) { break }
+              $no = Rva-ToOff $nameRva
+              if ($no -lt 0 -or $no -ge $bytes.Length) { break }
+              $e = $no
+              while ($e -lt $bytes.Length -and $bytes[$e] -ne 0) { $e++ }
+              $names.Add([Text.Encoding]::ASCII.GetString($bytes, $no, $e - $no))
+              $off += 20
+            }
+            return $names
+          }
+
+          $platDst = "desktop\resources\windows-amd64\sidecar"
+          $targets = @(Get-Item "$platDst\leno_vm.exe") + @(Get-ChildItem $platDst -Recurse -Filter "*.dll" -File)
+          $forbidden = '(?i)^(libwinpthread.*|libgcc.*|libstdc\+\+.*|msvcp\d+.*|vcruntime\d+.*|vcomp\d+.*|concrt\d+.*|ucrtbased\.dll|msvcrtd\.dll)$'
+          $hits = New-Object System.Collections.Generic.List[string]
+          foreach ($bin in $targets) {
+            $imports = Get-PeImportNames $bin.FullName
+            Write-Host "[pe-scan] $($bin.Name): $($imports -join ', ')"
+            foreach ($imp in $imports) {
+              if ($imp -match $forbidden) {
+                $hits.Add("$($bin.Name) -> $imp")
+              }
+            }
+          }
+          if ($hits.Count -gt 0) {
+            throw "Forbidden non-redistributable runtime DLL dependencies found:`n$($hits -join "`n")"
+          }
+          Write-Host "[pe-scan] PASS ($($targets.Count) PE binaries verified clean)"
+
       - name: Smoke-test Windows sidecar in clean PATH (no MinGW, no build dir)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+
           $vm = (Resolve-Path "desktop\resources\windows-amd64\sidecar\leno_vm.exe").Path
           $lenb = (Resolve-Path "desktop\resources\sidecar\musicdl_server.lenb").Path
           $plug = (Resolve-Path "desktop\resources\sidecar\plugins\sources.bin").Path
           $workDir = Split-Path $vm -Parent
+          $smokeTmp = Join-Path $env:TEMP ("leno_smoke_" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $smokeTmp | Out-Null
 
           $oldPath = $env:PATH
+          $oldAppData = $env:APPDATA
+          $oldLocal = $env:LOCALAPPDATA
           try {
             $env:PATH = "C:\Windows\System32;C:\Windows"
+            $env:APPDATA = Join-Path $smokeTmp "appdata"
+            $env:LOCALAPPDATA = Join-Path $smokeTmp "localappdata"
+            $outDir = Join-Path $smokeTmp "downloads"
+
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $vm
-            $psi.Arguments = "`"$lenb`" --port 0 --token smoketest --plugin `"$plug`""
+            $psi.Arguments = "`"$lenb`" --port 0 --token smoketest --plugin `"$plug`" --outdir `"$outDir`""
             $psi.WorkingDirectory = $workDir
             $psi.UseShellExecute = $false
             $psi.RedirectStandardOutput = $true
@@ -104,7 +238,6 @@ jobs:
               throw "leno_vm.exe handshake timed out in clean PATH"
             }
             $line = $lineTask.Result
-            $errOut = ""
             if ([string]::IsNullOrWhiteSpace($line)) {
               $p.WaitForExit(3000) | Out-Null
               $errOut = $p.StandardError.ReadToEnd()
@@ -117,28 +250,78 @@ jobs:
               throw "Sidecar handshake invalid: $line"
             }
             try {
+              $health = Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:$($h.port)/api/health" -TimeoutSec 5
+              if (-not $health.ok) { throw "Health endpoint returned not ok" }
               Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$($h.port)/api/shutdown" -Headers @{ Authorization = "Bearer smoketest" } -Body "{}" -ContentType "application/json" -TimeoutSec 5 | Out-Null
             } catch {
               $p.Kill()
+              throw
             }
-            $p.WaitForExit(5000) | Out-Null
+            if (-not $p.WaitForExit(5000)) {
+              $p.Kill()
+              throw "leno_vm.exe failed to exit after /api/shutdown"
+            }
           } finally {
             $env:PATH = $oldPath
+            $env:APPDATA = $oldAppData
+            $env:LOCALAPPDATA = $oldLocal
+            Remove-Item -Recurse -Force $smokeTmp -ErrorAction SilentlyContinue
           }
 
-      - name: Build MyGo app (Windows amd64)
+      - name: Run quality gates and build MyGo app (Windows amd64)
         working-directory: desktop
         shell: pwsh
         run: |
-          bun install
-          go test ./internal/store/...
-          bun run build -- -platform windows/amd64
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
 
-      - name: Upload Windows artifacts
+          $ver = "${{ steps.meta.outputs.version }}"
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run lint
+          go vet . ./internal/...
+          go test -v -race . ./internal/...
+
+          $env:MYGO_LDFLAGS = "-X desktop/internal/services.AppVersion=$ver"
+          bun run build -- -platform windows/amd64 -version $ver
+
+          $outDir = "build\windows-amd64"
+          $appExe = Join-Path $outDir "LenoMusic.exe"
+          $sidecarDir = Join-Path $outDir "sidecar"
+          if (-not (Test-Path $appExe)) { throw "Missing built app: $appExe" }
+          if (-not (Test-Path (Join-Path $sidecarDir "leno_vm.exe"))) { throw "Missing packaged leno_vm.exe in $sidecarDir" }
+          if (-not (Test-Path (Join-Path $sidecarDir "musicdl_server.lenb"))) { throw "Missing packaged musicdl_server.lenb in $sidecarDir" }
+
+          # Package portable zip (LenoMusic.exe + sidecar/ + companion runtime files; exclude setup installers).
+          $portableStage = Join-Path $env:TEMP ("lenomusic_portable_" + [guid]::NewGuid().ToString("N"))
+          $portableZip = Join-Path $outDir "LenoMusic-$ver-windows-amd64-portable.zip"
+          New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+          try {
+            Get-ChildItem $outDir -Force | Where-Object {
+              $_.Name -notlike "*-setup-*.exe" -and $_.Extension -ne ".zip"
+            } | ForEach-Object {
+              Copy-Item $_.FullName (Join-Path $portableStage $_.Name) -Recurse -Force
+            }
+            if (Test-Path $portableZip) { Remove-Item -Force $portableZip }
+            Compress-Archive -Path (Join-Path $portableStage "*") -DestinationPath $portableZip -CompressionLevel Optimal
+          } finally {
+            Remove-Item -Recurse -Force $portableStage -ErrorAction SilentlyContinue
+          }
+
+          $setups = @(Get-ChildItem $outDir -Filter "*-setup-*.exe" -File)
+          if ($setups.Count -eq 0) { throw "Missing NSIS setup installer in $outDir" }
+          if (-not (Test-Path $portableZip)) { throw "Missing portable zip: $portableZip" }
+          Write-Host "Built release artifacts:"
+          Get-Item $setups.FullName, $portableZip | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload Windows release artifacts (installer + portable zip only)
         uses: actions/upload-artifact@v4
         with:
           name: LenoMusic-windows-amd64
-          path: desktop/build/windows-amd64/**
+          path: |
+            desktop/build/windows-amd64/*-setup-*.exe
+            desktop/build/windows-amd64/*-portable.zip
+          if-no-files-found: error
 
   publish-release:
     name: Create Draft Release
@@ -155,11 +338,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           shopt -s globstar nullglob
-          files=(release-artifacts/**/*.{exe,zip,msi})
+          files=(release-artifacts/**/*-setup-*.exe release-artifacts/**/*-portable.zip)
           if [ ${#files[@]} -eq 0 ]; then
-            files=(release-artifacts/**/*)
+            echo "ERROR: No installer or portable zip artifacts found to publish" >&2
+            exit 1
           fi
+          printf 'Publishing artifacts:\n'
+          printf '  - %s\n' "${files[@]}"
           gh release create "${GITHUB_REF_NAME}" \
             --draft \
             --title "LenoMusic Desktop ${GITHUB_REF_NAME}" \

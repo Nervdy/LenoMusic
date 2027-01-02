@@ -26,23 +26,21 @@ const Array[int] KEY = [76, 101, 110, 111, 77, 117, 115, 105, 99, 83, 114, 99, 4
 bool g_tried = false
 bool g_ready = false
 string g_err = ""
-string g_binOverride = ""      // 测试/自定义安装可显式指定 sources.bin 路径
+string g_binOverride = ""      // 测试/自定义安装可显式指定 sources.bin 路径（作为回退或测试路径）
+string g_bundledBin = ""       // 随包默认 sources.bin 路径（优先级低于用户热更新后的 localUpdated）
 var g_bundle = null            // 动态模块句柄（modules.load_bytes 的返回值；模块全局供各线程共享 ✓）
 
 export func set_plugin_bin(string path) { g_binOverride = path }
+export func set_bundled_plugin_bin(string path) { g_bundledBin = path }
 
 func plugin_dir(): string {
     string d = dirs.join(Sys.dataDir(), "LenoMusic")
     return dirs.join(d, "plugins")
 }
 
-// 读取 + 解密 sources.bin → 明文 .lenm 字节（失败返回 "" 并写 g_err）
-func decrypt_bin(): string {
-    string localUpdated = dirs.join(plugin_dir(), "sources.bin")
-    string bin = if g_binOverride != "" then g_binOverride
-                 else if files.exists(localUpdated) then localUpdated
-                 else dirs.join(dirs.res_dir(), "plugins", "sources.bin")
-    if not files.exists(bin) {
+// 解密单个 sources.bin → 明文 .lenm 字节（失败返回 "" 并写 g_err）
+func decrypt_file(string bin): string {
+    if bin == "" or not files.exists(bin) {
         g_err = "未找到 plugins/sources.bin"
         return ""
     }
@@ -61,13 +59,10 @@ func decrypt_bin(): string {
     return plain
 }
 
-// 主线程调用：解密 + modules.load_bytes（必须在主线程；见 modules.c 的限制说明）
-//   之后工作线程里再多次调用 modules.call 是安全的 ✓
-export func init_plugin(): bool {
-    if g_tried { return g_ready }
-    g_tried = true
+func try_load_bin(string bin): bool {
+    if bin == "" or not files.exists(bin) { return false }
     try {
-        string plain = decrypt_bin()
+        string plain = decrypt_file(bin)
         if plain == "" { return false }
         var m = modules.load_bytes(plain)
         if m == null {
@@ -81,9 +76,38 @@ export func init_plugin(): bool {
         }
         g_bundle = m
         g_ready = true
+        g_err = ""
         return true
     } catch e {
         g_err = sprov.err_text(e)
+    }
+    return false
+}
+
+// 主线程调用：解密 + modules.load_bytes（必须在主线程；见 modules.c 的限制说明）
+//   之后工作线程里再多次调用 modules.call 是安全的 ✓
+//   加载优先级：localUpdated（用户热更新） > 显式 --bundled-plugin / --plugin > res_dir 随包默认；
+//   若 localUpdated 损坏或 ABI 不匹配，自动回退到随包版本，避免热更新失败把应用锁死 ✓
+export func init_plugin(): bool {
+    if g_tried { return g_ready }
+    g_tried = true
+    Array[string] candidates = []
+    string localUpdated = dirs.join(plugin_dir(), "sources.bin")
+    if files.exists(localUpdated) { candidates.add(localUpdated) }
+    if g_bundledBin != "" and not candidates.has(g_bundledBin) { candidates.add(g_bundledBin) }
+    if g_binOverride != "" and not candidates.has(g_binOverride) { candidates.add(g_binOverride) }
+    string resDefault = dirs.join(dirs.res_dir(), "plugins", "sources.bin")
+    if not candidates.has(resDefault) { candidates.add(resDefault) }
+
+    bool foundAny = false
+    for candidates to c {
+        if files.exists(c) {
+            foundAny = true
+            if try_load_bin(c) { return true }
+        }
+    }
+    if not foundAny {
+        g_err = "未找到 plugins/sources.bin"
     }
     return false
 }
@@ -252,6 +276,12 @@ export func local_version(): string {
         if v != "" { return v }
     }
     string localMan = dirs.join(plugin_dir(), "sources-manifest.json")
+    if not files.exists(localMan) and g_bundledBin != "" {
+        localMan = dirs.join(dirs.dirname(g_bundledBin), "sources-manifest.json")
+    }
+    if not files.exists(localMan) and g_binOverride != "" {
+        localMan = dirs.join(dirs.dirname(g_binOverride), "sources-manifest.json")
+    }
     if not files.exists(localMan) { localMan = dirs.join(dirs.res_dir(), "plugins", "sources-manifest.json") }
     if files.exists(localMan) {
         var lp = jsons.decode(files.read(localMan))

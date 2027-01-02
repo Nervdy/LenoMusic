@@ -10,4 +10,15 @@ export default defineConfig({
   frontendDist: "dist",
   bindings: "src/mygo.ts",
   out: "build",
+  resourcesExclude: [
+    "**/downloads/**",
+    "**/_lrc_tmp/**",
+    "**/test/**",
+    "**/tests/**",
+    "**/examples/**",
+    "**/native/**",
+    "**/.lenocache/**",
+    "**/.git/**",
+    "**/.DS_Store",
+  ],
 });

@@ -1,7 +1,7 @@
 // sidecar/musicdl_server.leno — LenoMusic Headless HTTP Sidecar
 //
 // 职责：作为无头本地 HTTP 服务运行，复用 lib/core + lib/import + lib/library + plugins/sources.bin，
-//       为 MyGo 桌面客户端提供搜索/探链/直链/封面/歌词/下载/历史/歌单导入/音乐库/设置 API。
+//       为 MyGo 桌面客户端提供搜索/探链/直链/封面/歌词/历史/歌单导入/音乐库/设置 API。
 //       刻意不 import SDL3，可在无图形环境稳定运行。
 //
 // 用法：
@@ -14,7 +14,6 @@ import jsons
 import times
 import threads
 import "HTTP" as http
-import "WebNet" as net
 import "../lib/core/dl_engine.leno" as eng
 import "../lib/core/plugin_provider.leno" as pluginprov
 import "../lib/core/source_provider.leno" as sprov
@@ -26,9 +25,7 @@ import "../lib/core/dl_version.leno" as ver
 import "../lib/library/library.leno" as libmod
 import "../lib/import/playlist_link.leno" as plink
 import "../lib/import/import_list.leno" as ilist
-import "../lib/import/import_match.leno" as imatch
 
-use net.HttpClient
 use sprov.(SourceInfo, SourceProvider)
 
 var g_token = ""
@@ -40,21 +37,30 @@ var g_searchCancel = threads.atomic(0)
 
 // ==================== 工具函数 ====================
 
-func parse_json_body(Dict req): Dict {
+struct ParsedBody {
+    bool ok = true
+    Dict data = {}
+    string err = ""
+}
+
+func parse_json_body(Dict req): ParsedBody {
     string raw = ""
     if req.has("body") {
         var b = req["body"]
         if b is string => s { raw = s }
     }
-    if strings.trim(raw) == "" { return {} }
+    if strings.trim(raw) == "" {
+        return new ParsedBody(ok = true, data = {}, err = "")
+    }
     try {
         var parsed = jsons.decode(raw)
-        if parsed is Dict => d { return d }
+        if parsed is Dict => d {
+            return new ParsedBody(ok = true, data = d, err = "")
+        }
+        return new ParsedBody(ok = false, data = {}, err = "请求体必须是 JSON 对象")
     } catch e {
-        string _m = eng.errmsg(e)
-        return {}
+        return new ParsedBody(ok = false, data = {}, err = "JSON 解析失败: " + eng.errmsg(e))
     }
-    return {}
 }
 
 func d_str(Dict d, string key, string def = ""): string {
@@ -101,15 +107,54 @@ func d_str_array(Dict d, string key): Array[string] {
     return out
 }
 
-func to_str_row(any item): Array[string] {
-    Array[string] out = []
-    if item is Array => arr {
-        for arr to x {
-            if x is string => s { out.add(s) }
-            else { out.add(_str(x)) }
-        }
+func rm_quiet(string p) {
+    if p == "" { return }
+    try {
+        if files.exists(p) { files.delete(p) }
+    } catch e {
+        string _m = eng.errmsg(e)
     }
-    return out
+}
+
+func norm_cmp_path(string p): string {
+    string s = p.replace("\\", "/")
+    while s.len() > 1 and s.ends_with("/") {
+        s = s.slice(0, s.len() - 2)
+    }
+    if _os() == "windows" { s = s.to_lower() }
+    return s
+}
+
+func is_path_under(string path, string dir): bool {
+    if path == "" or dir == "" { return false }
+    string np = norm_cmp_path(path)
+    string nd = norm_cmp_path(dir)
+    return np == nd or strings.starts_with(np, nd + "/")
+}
+
+func last_sep_idx(string s): int {
+    int sep = -1
+    int q = s.find(" - ")
+    while q >= 0 {
+        sep = q
+        q = s.find(" - ", q + 1)
+    }
+    return sep
+}
+
+func split_stem_meta(string stem, string nameOrder): Array[string] {
+    int sep = last_sep_idx(stem)
+    if sep <= 0 { return [stem, ""] }
+    string left = strings.trim(stem.slice(0, sep - 1))
+    string right = ""
+    if sep + 3 < stem.len() {
+        right = strings.trim(stem.slice(sep + 3, stem.len() - 1))
+    }
+    if nameOrder == "artist_name" {
+        if right == "" { return [left, ""] }
+        return [right, left]
+    }
+    return [left, right]
 }
 
 func row_to_dict(Array[string] r): Dict {
@@ -118,6 +163,7 @@ func row_to_dict(Array[string] r): Dict {
     int nbytes = srow.rowbytes(r)
     string url = srow.rowurl(r)
     bool hasUrl = url != ""
+    bool isTrial = eng.trial_clip(r)
     return {
         id: srow.rowid(r),
         name: srow.rowname(r),
@@ -134,8 +180,8 @@ func row_to_dict(Array[string] r): Dict {
         cover: srow.rowcover(r),
         playlist: srow.rowplaylist(r),
         subdir: srow.rowsubdir(r),
-        downloadable: hasUrl or nbytes > 0,
-        trialClip: eng.trial_clip(r)
+        downloadable: (hasUrl or nbytes > 0) and not isTrial,
+        trialClip: isTrial
     }
 }
 
@@ -182,7 +228,7 @@ func resolve_outdir(string reqDir): string {
     dlset.DlSettings st = dlset.load()
     if strings.trim(st.outdir) != "" { return st.outdir }
     if g_defaultOutDir != "" { return g_defaultOutDir }
-    return dirs.join(dirs.script_dir(), "downloads")
+    return dirs.join(hist.data_dir(), "downloads")
 }
 
 func resolve_cachedir(string outdir): string {
@@ -232,24 +278,28 @@ func apply_settings_to_engine(dlset.DlSettings s) {
     eng.set_templates(s.pathTpl, s.nameTpl, s.conflict)
 }
 
-func scan_audio_dir(string dirPath): Array[Dict] {
+func scan_audio_dir(string dirPath, string excludeDir, string nameOrder): Array[Dict] {
     Array[Dict] items = []
     if dirPath == "" or not dirs.exists(dirPath) { return items }
     Array[string] paths = libmod.collect_audio(dirPath)
     for paths to p {
+        string np = p.replace("\\", "/")
+        if strings.has(np, "/_lrc_tmp/") or np.ends_with("/_lrc_tmp") { continue }
+        if excludeDir != "" and is_path_under(p, excludeDir) { continue }
         try {
             var st = dirs.stat(p)
             string base = dirs.basename(p)
             string stem = dirs.stem(base)
             string extRaw = dirs.extname(base)
-            string ext = if strings.starts_with(extRaw, ".") then extRaw.byte_slice(1, extRaw.byte_len() - 1).to_lower() else extRaw.to_lower()
-            string title = stem
-            string artist = ""
-            int sep = strings.byte_find(stem, " - ")
-            if sep > 0 {
-                title = strings.trim(stem.byte_slice(0, sep - 1))
-                artist = strings.trim(stem.byte_slice(sep + 3, stem.byte_len() - 1))
+            string ext = ""
+            if strings.starts_with(extRaw, ".") and extRaw.byte_len() > 1 {
+                ext = extRaw.byte_slice(1, extRaw.byte_len() - 1).to_lower()
+            } else {
+                ext = extRaw.to_lower()
             }
+            Array[string] parts = split_stem_meta(stem, nameOrder)
+            string title = parts[0]
+            string artist = parts[1]
             items.add({
                 path: p,
                 filename: base,
@@ -265,16 +315,6 @@ func scan_audio_dir(string dirPath): Array[Dict] {
         }
     }
     return items
-}
-
-// ==================== 线程 worker ====================
-
-func search_src_worker(string src, string kw, int limit, Atomic cancel): Array[Array[string]] {
-    return eng.search_source_cancel(src, kw, limit, null, cancel)
-}
-
-func probe_slice_worker(Array[Array[string]] rows, int budget, Atomic cancel): Array[Array[string]] {
-    return eng.probe_rows_budget_cancel(rows, budget, cancel)
 }
 
 // ==================== 路由处理 ====================
@@ -307,7 +347,11 @@ func handle_sources(Dict req): Dict {
 }
 
 func handle_search(Dict req): Dict {
-    Dict body = parse_json_body(req)
+    ParsedBody pb = parse_json_body(req)
+    if not pb.ok {
+        return http.jsonStatus(400, {ok: false, error: pb.err})
+    }
+    Dict body = pb.data
     string kw = strings.trim(d_str(body, "keyword", ""))
     if kw == "" {
         return http.jsonStatus(400, {ok: false, error: "keyword 不能为空"})
@@ -332,13 +376,14 @@ func handle_search(Dict req): Dict {
     g_searchCancel = cancel
     // 阶段 A：在主线程依次执行各音源搜索（避免 macOS 下子线程写 LenoWeb 模块全局槽导致卡死/空结果）
     Array[Array[string]] rawRows = []
+    Dict[string, string] errors = {}
     for srcs to sid {
         if cancel.load() != 0 { break }
         try {
             Array[Array[string]] part = eng.search_source_cancel(sid, kw, limit, null, cancel)
             for part to r { rawRows.add(r) }
         } catch e {
-            string _m = eng.errmsg(e)
+            errors.set(sid, eng.errmsg(e))
         }
     }
 
@@ -348,6 +393,7 @@ func handle_search(Dict req): Dict {
         try {
             finalRows = eng.probe_rows_budget_cancel(rawRows, probeBudget, cancel)
         } catch e {
+            errors.set("_probe", eng.errmsg(e))
             finalRows = rawRows
         }
     }
@@ -364,12 +410,17 @@ func handle_search(Dict req): Dict {
         keyword: kw,
         total: items.len(),
         hiddenCount: hiddenCount,
-        items: items
+        items: items,
+        errors: errors
     })
 }
 
 func handle_probe(Dict req): Dict {
-    Dict body = parse_json_body(req)
+    ParsedBody pb = parse_json_body(req)
+    if not pb.ok {
+        return http.jsonStatus(400, {ok: false, error: pb.err})
+    }
+    Dict body = pb.data
     Array[Array[string]] rows = []
     if body.has("items") {
         var rawItems = body["items"]
@@ -382,21 +433,29 @@ func handle_probe(Dict req): Dict {
     if rows.len() == 0 { return http.json({ok: true, items: []}) }
     Atomic cancel = threads.atomic(0)
     Array[Array[string]] probed = rows
+    string probeErr = ""
     try {
         probed = eng.probe_rows_budget_cancel(rows, 15000, cancel)
     } catch e {
+        probeErr = eng.errmsg(e)
         probed = rows
     }
     Array[Dict] items = []
     for probed to r { items.add(row_to_dict(r)) }
-    return http.json({ok: true, items: items})
+    return http.json({ok: probeErr == "", error: probeErr, items: items})
 }
 
 func handle_track_url(Dict req): Dict {
-    Dict body = parse_json_body(req)
-    string src = d_str(body, "src", "kuwo")
-    string id = d_str(body, "id", "")
-    string existing = d_str(body, "url", "")
+    ParsedBody pb = parse_json_body(req)
+    if not pb.ok {
+        return http.jsonStatus(400, {ok: false, error: pb.err})
+    }
+    Dict body = pb.data
+    string src = strings.trim(d_str(body, "src", "kuwo"))
+    if src == "" { src = "kuwo" }
+    string id = strings.trim(d_str(body, "id", ""))
+    string existing = strings.trim(d_str(body, "url", ""))
+    bool needCover = d_bool(body, "needCover", false)
     if id == "" and existing == "" {
         return http.jsonStatus(400, {ok: false, error: "缺少 id 或 url"})
     }
@@ -405,28 +464,35 @@ func handle_track_url(Dict req): Dict {
         link = g_provider.directUrl(src, id)
     }
     Array[string] hdrs = g_provider.headersFor(src)
-    string cover = d_str(body, "cover", "")
-    if cover == "" and id != "" {
+    string cover = strings.trim(d_str(body, "cover", ""))
+    if needCover and cover == "" and id != "" {
         try { cover = g_provider.coverUrl(src, id) } catch e { cover = "" }
     }
     return http.json({
-        ok: link != "",
+        ok: link != "" or (needCover and cover != ""),
         url: link,
         cover: cover,
+        coverUrl: cover,
         headers: hdrs
     })
 }
 
 func handle_track_lyric(Dict req): Dict {
-    Dict body = parse_json_body(req)
+    ParsedBody pb = parse_json_body(req)
+    if not pb.ok {
+        return http.jsonStatus(400, {ok: false, error: pb.err})
+    }
+    Dict body = pb.data
     srow.SongRow job = dict_to_songrow(body)
-    string src = if job.src == "" then "kuwo" else job.src
-    string outdir = resolve_outdir("")
-    string tmpDir = dirs.join(resolve_cachedir(outdir), "_lrc_tmp")
+    string src = strings.trim(job.src)
+    if src == "" { src = "kuwo" }
+    string tmpDir = dirs.join(_tmpdir(), "lenomusic_lrc_tmp")
     dirs.mkdir_p(tmpDir)
     string safeName = util.sanitizefilename(job.id + "_" + src + "_" + job.name)
-    if safeName == "" { safeName = "lyric_" + _str(_int(times.now())) }
-    string lrcPath = dirs.join(tmpDir, safeName + ".lrc")
+    if safeName == "" { safeName = "lyric" }
+    string stem = safeName + "_" + _str(_int(times.ms()))
+    string lrcPath = dirs.join(tmpDir, stem + ".lrc")
+    string lrcxPath = dirs.join(tmpDir, stem + ".lrcx")
     int n = 0
     try {
         n = g_provider.saveLyric(job, lrcPath, src)
@@ -435,6 +501,8 @@ func handle_track_lyric(Dict req): Dict {
     if n > 0 and files.exists(lrcPath) {
         try { content = files.read(lrcPath) } catch e { content = "" }
     }
+    rm_quiet(lrcPath)
+    rm_quiet(lrcxPath)
     return http.json({
         ok: content != "",
         bytes: n,
@@ -442,93 +510,12 @@ func handle_track_lyric(Dict req): Dict {
     })
 }
 
-func handle_download_one(Dict req): Dict {
-    Dict body = parse_json_body(req)
-    srow.SongRow job = dict_to_songrow(body)
-    string mode = d_str(body, "mode", "download") // "download" | "cache"
-    bool wantLyric = d_bool(body, "wantLyric", true)
-    bool lyricOnly = d_bool(body, "lyricOnly", false)
-    string outdir = resolve_outdir(d_str(body, "outdir", ""))
-    string targetDir = if mode == "cache" then resolve_cachedir(outdir) else outdir
-    dirs.mkdir_p(targetDir)
-
-    string src = if job.src == "" then "kuwo" else job.src
-    string ext = if job.ext == "" then "flac" else job.ext.to_lower()
-    string base = eng.preview_base(job)
-    if base == "" { base = util.sanitizefilename(job.name + " - " + job.artist) }
-    string outPath = dirs.join(targetDir, base + "." + ext)
-    string lrcPath = util.lrcpath(outPath)
-
-    if lyricOnly {
-        int lb = 0
-        try { lb = g_provider.saveLyric(job, lrcPath, src) } catch e { lb = 0 }
-        return http.json({
-            ok: lb > 0,
-            path: lrcPath,
-            lyricBytes: lb,
-            status: if lb > 0 then "done" else "no_lyric"
-        })
-    }
-
-    // 已存在则直接复用（非强制重下）
-    if not job.force and files.exists(outPath) {
-        var st = dirs.stat(outPath)
-        if st.size > 1024 {
-            return http.json({
-                ok: true,
-                path: outPath,
-                bytes: st.size,
-                sizetext: strings.fmt_size(st.size),
-                cached: true,
-                status: "exists"
-            })
-        }
-    }
-
-    string link = job.url
-    if link == "" { link = g_provider.directUrl(src, job.id) }
-    if link == "" {
-        return http.jsonStatus(502, {ok: false, error: "无法获取直链", status: "no_url"})
-    }
-
-    HttpClient client = new HttpClient()
-    eng.preparefor(client, src)
-    int got = 0
-    try {
-        got = eng.dl_one(client, link, outPath, null, 0, null)
-    } catch ex {
-        return http.jsonStatus(500, {ok: false, error: eng.errmsg(ex), status: "failed"})
-    }
-
-    int lb = 0
-    if wantLyric and got > 0 {
-        try { lb = g_provider.saveLyric(job, lrcPath, src) } catch e { lb = 0 }
-    }
-
-    if got > 0 and mode == "download" {
-        string label = job.name + " - " + job.artist
-        Array[string] hrow = hist.mkrow(
-            label, ext, strings.fmt_size(got), "完成", outPath, _int(times.now()),
-            got, src, job.id, job.album, ext, job.playlist, job.name, job.artist, _int(times.now())
-        )
-        hist.append([hrow])
-    }
-
-    return http.json({
-        ok: got > 0,
-        path: outPath,
-        bytes: got,
-        sizetext: strings.fmt_size(got),
-        lyricBytes: lb,
-        status: if got > 0 then "done" else "failed"
-    })
-}
-
 func handle_local_files(Dict req): Dict {
+    dlset.DlSettings st = dlset.load()
     string outdir = resolve_outdir(http.query(req, "outdir", ""))
     string cachedir = resolve_cachedir(outdir)
-    Array[Dict] downloaded = scan_audio_dir(outdir)
-    Array[Dict] cached = scan_audio_dir(cachedir)
+    Array[Dict] downloaded = scan_audio_dir(outdir, cachedir, st.nameorder)
+    Array[Dict] cached = scan_audio_dir(cachedir, "", st.nameorder)
     Array[Array[string]] hrows = hist.load()
     Array[Dict] history = []
     for hrows to r {
@@ -569,7 +556,11 @@ func handle_settings_get(Dict req): Dict {
 }
 
 func handle_settings_put(Dict req): Dict {
-    Dict body = parse_json_body(req)
+    ParsedBody pb = parse_json_body(req)
+    if not pb.ok {
+        return http.jsonStatus(400, {ok: false, error: pb.err})
+    }
+    Dict body = pb.data
     dlset.DlSettings st = dlset.load()
     if body.has("workers") { st.workers = dlset.clamp_workers(d_int(body, "workers", st.workers)) }
     if body.has("lyric") { st.lyric = d_bool(body, "lyric", st.lyric) }
@@ -584,22 +575,30 @@ func handle_settings_put(Dict req): Dict {
     if body.has("fmt") { st.fmt = d_str(body, "fmt", st.fmt) }
     if body.has("cachedir") { st.cachedir = d_str(body, "cachedir", st.cachedir) }
     if body.has("nameorder") { st.nameorder = dlset.clamp_nameorder(d_str(body, "nameorder", st.nameorder)) }
+    if body.has("fontscale") { st.fontscale = dlset.clamp_fontscale(d_int(body, "fontscale", st.fontscale)) }
     if body.has("lyricmode") { st.lyricmode = dlset.clamp_lyricmode(d_str(body, "lyricmode", st.lyricmode)) }
     if body.has("cover") { st.cover = d_bool(body, "cover", st.cover) }
     if body.has("embed") { st.embed = d_bool(body, "embed", st.embed) }
     if body.has("pathTpl") { st.pathTpl = d_str(body, "pathTpl", st.pathTpl) }
     if body.has("nameTpl") { st.nameTpl = d_str(body, "nameTpl", st.nameTpl) }
     if body.has("conflict") { st.conflict = dlset.clamp_conflict(d_str(body, "conflict", st.conflict)) }
-    dlset.save(st)
+    if not dlset.save(st) {
+        return http.jsonStatus(500, {ok: false, error: "保存设置失败"})
+    }
     apply_settings_to_engine(st)
     return http.json({ok: true, settings: settings_to_dict(st)})
 }
 
 func handle_import_parse(Dict req): Dict {
-    Dict body = parse_json_body(req)
+    ParsedBody pb = parse_json_body(req)
+    if not pb.ok {
+        return http.jsonStatus(400, {ok: false, error: pb.err})
+    }
+    Dict body = pb.data
     string text = d_str(body, "text", "")
     string filename = d_str(body, "filename", "")
-    string fmt = d_str(body, "format", "auto")
+    string fmt = strings.trim(d_str(body, "format", "")).to_lower()
+    if fmt == "auto" { fmt = "" }
     if strings.trim(text) == "" {
         return http.jsonStatus(400, {ok: false, error: "输入内容为空"})
     }
@@ -642,7 +641,11 @@ func handle_import_parse(Dict req): Dict {
 }
 
 func handle_library_scan(Dict req): Dict {
-    Dict body = parse_json_body(req)
+    ParsedBody pb = parse_json_body(req)
+    if not pb.ok {
+        return http.jsonStatus(400, {ok: false, error: pb.err})
+    }
+    Dict body = pb.data
     string root = resolve_outdir(d_str(body, "dir", ""))
     Array[Array[string]] rows = libmod.scan(root)
     Array[Dict] items = []
@@ -691,7 +694,9 @@ func register_routes(Dict app) {
     http.post(app, "/api/probe", handle_probe)
     http.post(app, "/api/track/url", handle_track_url)
     http.post(app, "/api/track/lyric", handle_track_lyric)
-    http.post(app, "/api/downloads/one", handle_download_one)
+    http.post(app, "/api/downloads/one", func(Dict req): Dict {
+        return http.jsonStatus(410, {ok: false, error: "POST /api/downloads/one 已下线，请使用桌面端 Go 原生下载接口"})
+    })
     http.get(app, "/api/local", handle_local_files)
     http.post(app, "/api/history/clear", handle_history_clear)
     http.get(app, "/api/settings", handle_settings_get)
@@ -719,7 +724,7 @@ main() {
             i = i + 2
             continue
         }
-        if a == "--plugin" and i + 1 < argv.len() {
+        if (a == "--plugin" or a == "--bundled-plugin") and i + 1 < argv.len() {
             pluginPath = argv[i + 1]
             i = i + 2
             continue
@@ -738,11 +743,11 @@ main() {
     }
 
     if pluginPath != "" {
-        pluginprov.set_plugin_bin(pluginPath)
+        pluginprov.set_bundled_plugin_bin(pluginPath)
     } else {
         string rootPlugin = dirs.join(dirs.join(dirs.dirname(dirs.script_dir()), "plugins"), "sources.bin")
         if files.exists(rootPlugin) {
-            pluginprov.set_plugin_bin(rootPlugin)
+            pluginprov.set_bundled_plugin_bin(rootPlugin)
         }
     }
 

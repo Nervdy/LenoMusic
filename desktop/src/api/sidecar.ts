@@ -1,20 +1,43 @@
-import { AppService, type RuntimeStatus } from "../mygo";
-import type {
-  HistoryItem,
-  LocalAudioFile,
-  SearchTrack,
-  SidecarSettings,
-  SourceInfo,
-} from "../types/music";
+import { AppService, MusicStoreService, type LocalFilesResult, type RuntimeStatus } from "../mygo";
+import type { SearchTrack, SidecarSettings, SourceInfo } from "../types/music";
+
+const SAFE_AUDIO_EXTS = new Set([
+  "mp3",
+  "flac",
+  "wav",
+  "ogg",
+  "m4a",
+  "aac",
+  "opus",
+  "wma",
+  "ape",
+  "alac",
+]);
+
+function normalizeAudioExt(raw: string | undefined, fallback = "mp3"): string {
+  const cleaned = (raw || "")
+    .trim()
+    .replace(/^\./, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+  return SAFE_AUDIO_EXTS.has(cleaned) ? cleaned : fallback;
+}
+
+function extractSafeAudioExtFromPath(absPath: string, fallback = "mp3"): string {
+  const cleanPath = absPath.split(/[?#]/, 1)[0] || "";
+  const slashIdx = Math.max(cleanPath.lastIndexOf("/"), cleanPath.lastIndexOf("\\"));
+  const base = slashIdx >= 0 ? cleanPath.slice(slashIdx + 1) : cleanPath;
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx <= 0 || dotIdx === base.length - 1) return fallback;
+  return normalizeAudioExt(base.slice(dotIdx + 1), fallback);
+}
 
 export class SidecarClient {
-  private token: string;
   private mediaBaseUrl: string;
   private started: boolean;
 
-  constructor(rt: RuntimeStatus) {
-    this.token = rt.sidecarToken;
-    this.mediaBaseUrl = rt.mediaBaseUrl;
+  constructor(rt: Pick<RuntimeStatus, "started" | "mediaBaseUrl">) {
+    this.mediaBaseUrl = (rt.mediaBaseUrl || "").replace(/\/+$/, "");
     this.started = rt.started;
   }
 
@@ -29,32 +52,28 @@ export class SidecarClient {
       throw new DOMException("Aborted", "AbortError");
     }
 
-    const callPromise = AppService.sidecarRequest(method, path, bodyStr);
+    // 使用 mygo-runtime 原生 .with({ signal }) 将取消直接透传至 Go context，避免 Promise.race 泄漏与未捕获拒绝
     const res = signal
-      ? await Promise.race([
-          callPromise,
-          new Promise<never>((_, reject) => {
-            signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
-              once: true,
-            });
-          }),
-        ])
-      : await callPromise;
+      ? await AppService.sidecarRequest.with({ signal })(method, path, bodyStr)
+      : await AppService.sidecarRequest(method, path, bodyStr);
 
-    let data: any = {};
+    let data: Record<string, unknown> = {};
     try {
-      data = res.body ? JSON.parse(res.body) : {};
+      data = res.body ? (JSON.parse(res.body) as Record<string, unknown>) : {};
     } catch {
       throw new Error(`Sidecar 返回非 JSON (${res.status}): ${res.body.slice(0, 120)}`);
     }
     if (res.status < 200 || res.status >= 300) {
-      throw new Error(data?.error || `HTTP ${res.status}`);
+      const errMsg = typeof data.error === "string" && data.error ? data.error : `HTTP ${res.status}`;
+      throw new Error(errMsg);
     }
     return data as T;
   }
 
-  getSources() {
-    return this.request<{ ok: boolean; sources: SourceInfo[]; pluginVersion: string }>("/api/sources");
+  getSources(signal?: AbortSignal) {
+    return this.request<{ ok: boolean; sources: SourceInfo[]; pluginVersion: string }>("/api/sources", {
+      signal,
+    });
   }
 
   search(
@@ -67,6 +86,7 @@ export class SidecarClient {
       total: number;
       hiddenCount: number;
       items: SearchTrack[];
+      errors?: string[];
     }>("/api/search", {
       method: "POST",
       body: JSON.stringify({ ...params, probe: params.probe ?? true }),
@@ -81,24 +101,19 @@ export class SidecarClient {
     });
   }
 
-  probeRows(items: SearchTrack[]) {
+  probeRows(items: SearchTrack[], signal?: AbortSignal) {
     return this.request<{ ok: boolean; items: SearchTrack[] }>("/api/probe", {
       method: "POST",
       body: JSON.stringify({ items }),
+      signal,
     });
   }
 
-  getTrackUrl(track: Pick<SearchTrack, "src" | "id" | "url" | "cover">) {
-    return this.request<{ ok: boolean; url: string; cover: string; headers: string[] }>("/api/track/url", {
-      method: "POST",
-      body: JSON.stringify(track),
-    });
-  }
-
-  getTrackLyric(track: SearchTrack) {
+  getTrackLyric(track: SearchTrack, signal?: AbortSignal) {
     return this.request<{ ok: boolean; bytes: number; lrc: string }>("/api/track/lyric", {
       method: "POST",
       body: JSON.stringify(track),
+      signal,
     });
   }
 
@@ -109,6 +124,7 @@ export class SidecarClient {
     nameorder?: string;
     wantLyric?: boolean;
     lyricOnly?: boolean;
+    cover?: boolean;
     mode?: "download" | "cache";
   }) {
     return AppService.downloadTrack({
@@ -125,30 +141,21 @@ export class SidecarClient {
       mode: params.mode || "download",
       wantLyric: params.wantLyric ?? true,
       lyricOnly: params.lyricOnly ?? false,
+      cover: params.cover ?? false,
+      coverUrl: params.track.cover || "",
     });
   }
 
-  getLocalFiles(outdir?: string) {
-    const q = outdir ? `?outdir=${encodeURIComponent(outdir)}` : "";
-    return this.request<{
-      ok: boolean;
-      outdir: string;
-      cachedir: string;
-      downloaded: LocalAudioFile[];
-      cached: LocalAudioFile[];
-      history: HistoryItem[];
-    }>(`/api/local${q}`);
+  getLocalFiles(outdir?: string, cachedir?: string): Promise<LocalFilesResult> {
+    return AppService.listLocalFiles(outdir || "", cachedir || "");
   }
 
-  clearHistory() {
-    return this.request<{ ok: boolean }>("/api/history/clear", {
-      method: "POST",
-      body: JSON.stringify({}),
-    });
+  clearHistory(): Promise<void> {
+    return MusicStoreService.clearDownloadHistory();
   }
 
-  getSettings() {
-    return this.request<{ ok: boolean; settings: SidecarSettings }>("/api/settings");
+  getSettings(signal?: AbortSignal) {
+    return this.request<{ ok: boolean; settings: SidecarSettings }>("/api/settings", { signal });
   }
 
   saveSettings(patch: Partial<SidecarSettings>) {
@@ -197,18 +204,46 @@ export class SidecarClient {
   }
 
   buildLocalFileUrl(absPath: string): string {
-    const ext = absPath.split(".").pop()?.toLowerCase() || "flac";
-    return `${this.mediaBaseUrl}/media/file.${ext}?path=${encodeURIComponent(absPath)}`;
+    if (!this.mediaBaseUrl || !absPath) return "";
+    const safeExt = extractSafeAudioExtFromPath(absPath, "mp3");
+    return `${this.mediaBaseUrl}/file.${safeExt}?path=${encodeURIComponent(absPath)}`;
   }
 
-  buildStreamUrl(track: SearchTrack): string {
-    const ext = (track.ext || "flac").replace(/^\./, "").toLowerCase();
+  buildStreamUrl(track: SearchTrack, opts?: { refresh?: boolean }): string {
+    if (!this.mediaBaseUrl) return "";
+    const cleanExt = normalizeAudioExt(track.ext, "mp3");
     const params = new URLSearchParams({
       src: track.src || "kuwo",
       id: track.id || "",
-      url: track.url || "",
-      ext,
+      name: track.name || "",
+      artist: track.artist || "",
+      ext: cleanExt,
     });
-    return `${this.mediaBaseUrl}/media/stream.${ext}?${params.toString()}`;
+    if (opts?.refresh) {
+      params.set("refresh", "1");
+    }
+    return `${this.mediaBaseUrl}/stream.${cleanExt}?${params.toString()}`;
+  }
+
+  buildCoverUrl(
+    track: Pick<SearchTrack, "src" | "id" | "cover" | "localPath"> | null | undefined
+  ): string {
+    if (!this.mediaBaseUrl || !track) return "";
+    const localPath = (track.localPath || "").trim();
+    const isHttpCover = /^https?:\/\//i.test(track.cover || "");
+    const hasOnlineIdentity = Boolean(track.src && track.src !== "local" && track.id);
+    if (!localPath && !isHttpCover && !hasOnlineIdentity) return "";
+    const params = new URLSearchParams();
+    if (localPath) {
+      params.set("path", localPath);
+    }
+    if (hasOnlineIdentity) {
+      params.set("src", track.src);
+      params.set("id", track.id);
+    }
+    if (isHttpCover) {
+      params.set("url", track.cover);
+    }
+    return `${this.mediaBaseUrl}/cover?${params.toString()}`;
   }
 }
