@@ -283,7 +283,7 @@ jobs:
           go test -v -race . ./internal/...
 
           $env:MYGO_LDFLAGS = "-X desktop/internal/services.AppVersion=$ver"
-          bun run build -- -platform windows/amd64 -version $ver
+          bun run build -- -platform windows/amd64 -version $ver -skip-installer
 
           $outDir = "build\windows-amd64"
           $appExe = Join-Path $outDir "LenoMusic.exe"
@@ -291,36 +291,24 @@ jobs:
           if (-not (Test-Path $appExe)) { throw "Missing built app: $appExe" }
           if (-not (Test-Path (Join-Path $sidecarDir "leno_vm.exe"))) { throw "Missing packaged leno_vm.exe in $sidecarDir" }
           if (-not (Test-Path (Join-Path $sidecarDir "musicdl_server.lenb"))) { throw "Missing packaged musicdl_server.lenb in $sidecarDir" }
+          if (-not (Test-Path (Join-Path $sidecarDir "plugins\sources.bin"))) { throw "Missing packaged plugins\sources.bin in $sidecarDir" }
 
-          # Package portable zip (LenoMusic.exe + sidecar/ + companion runtime files; exclude setup installers).
-          $portableStage = Join-Path $env:TEMP ("lenomusic_portable_" + [guid]::NewGuid().ToString("N"))
-          $portableZip = Join-Path $outDir "LenoMusic-$ver-windows-amd64-portable.zip"
-          New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
-          try {
-            Get-ChildItem $outDir -Force | Where-Object {
-              $_.Name -notlike "*-setup-*.exe" -and $_.Extension -ne ".zip"
-            } | ForEach-Object {
-              Copy-Item $_.FullName (Join-Path $portableStage $_.Name) -Recurse -Force
-            }
-            if (Test-Path $portableZip) { Remove-Item -Force $portableZip }
-            Compress-Archive -Path (Join-Path $portableStage "*") -DestinationPath $portableZip -CompressionLevel Optimal
-          } finally {
-            Remove-Item -Recurse -Force $portableStage -ErrorAction SilentlyContinue
-          }
+          # Stage portable runtime files (LenoMusic.exe + sidecar/) into a clean directory.
+          # Upload the directory directly (not pre-zipped) so Actions produces a single-layer zip.
+          $portableDir = "release-portable"
+          if (Test-Path $portableDir) { Remove-Item -Recurse -Force $portableDir }
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item $appExe (Join-Path $portableDir "LenoMusic.exe") -Force
+          Copy-Item $sidecarDir (Join-Path $portableDir "sidecar") -Recurse -Force
 
-          $setups = @(Get-ChildItem $outDir -Filter "*-setup-*.exe" -File)
-          if ($setups.Count -eq 0) { throw "Missing NSIS setup installer in $outDir" }
-          if (-not (Test-Path $portableZip)) { throw "Missing portable zip: $portableZip" }
-          Write-Host "Built release artifacts:"
-          Get-Item $setups.FullName, $portableZip | Select-Object Name, Length | Format-Table -AutoSize
+          Write-Host "Staged portable directory contents:"
+          Get-ChildItem $portableDir -Force | Select-Object Name, Length, Mode | Format-Table -AutoSize
 
-      - name: Upload Windows release artifacts (installer + portable zip only)
+      - name: Upload Windows portable artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LenoMusic-windows-amd64
-          path: |
-            desktop/build/windows-amd64/*-setup-*.exe
-            desktop/build/windows-amd64/*-portable.zip
+          name: LenoMusic-windows-amd64-portable
+          path: desktop/release-portable
           if-no-files-found: error
 
   publish-release:
@@ -329,26 +317,28 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - name: Download all artifacts
+      - name: Download portable artifact
         uses: actions/download-artifact@v4
         with:
-          path: release-artifacts
+          name: LenoMusic-windows-amd64-portable
+          path: release-portable
 
-      - name: Publish GitHub Draft Release
+      - name: Package single-layer portable zip and publish GitHub Draft Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          shopt -s globstar nullglob
-          files=(release-artifacts/**/*-setup-*.exe release-artifacts/**/*-portable.zip)
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "ERROR: No installer or portable zip artifacts found to publish" >&2
+          VER="${GITHUB_REF_NAME#v}"
+          ZIP_NAME="LenoMusic-${VER}-windows-amd64-portable.zip"
+          if [ ! -f "release-portable/LenoMusic.exe" ] || [ ! -d "release-portable/sidecar" ]; then
+            echo "ERROR: release-portable missing LenoMusic.exe or sidecar/" >&2
+            ls -la release-portable || true
             exit 1
           fi
-          printf 'Publishing artifacts:\n'
-          printf '  - %s\n' "${files[@]}"
+          (cd release-portable && zip -r -9 "../${ZIP_NAME}" .)
+          ls -lh "${ZIP_NAME}"
           gh release create "${GITHUB_REF_NAME}" \
             --draft \
             --title "LenoMusic Desktop ${GITHUB_REF_NAME}" \
             --generate-notes \
-            "${files[@]}"
+            "${ZIP_NAME}"
